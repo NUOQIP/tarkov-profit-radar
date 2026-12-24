@@ -39,7 +39,13 @@ export function applyCategoryMetadata(data) {
 const CURRENCY_IDS = new Set(['5449016a4bdc2d6f028b456f', '5696686a4bdc2da3298b456a', '569668774bdc2da2298b4568', '5d235b4d86f7742e017bc88a']);
 const positive = n => Number.isFinite(n) && n > 0;
 const values = x => Array.isArray(x) ? x : Object.values(x || {});
-export const MODEL_VERSION = '2026-10-21-v5';
+export const MODEL_VERSION = '2026-10-26-v13';
+export const SIGNAL_PROVENANCE_VERSION = 1;
+export const SIGNAL_RULES = Object.freeze({
+  quoteMaxAge:150*60000, observationWindow:90*60000, maxGap:30*60000,
+  minSpan:30*60000, minScans:2, minOffers:10, minSampleSpacing:5*60000, maxRecentScans:256,
+  historyObservationWindow:8*FRESH_MS, historyMaxGap:150*60000, historyMinSpan:FRESH_MS
+});
 export const TRADING_NAMES={prapor:'Prapor',therapist:'Therapist',fence:'Fence',skier:'Skier',peacekeeper:'Peacekeeper',mechanic:'Mechanic',ragman:'Ragman',jaeger:'Jaeger',ref:'Ref'};
 export const tradingTraders=data=>values(data.traders).filter(t=>Object.hasOwn(TRADING_NAMES,t.slug));
 export const productionStations=data=>values(data.stations).filter(s=>!['bitcoin-farm','cultist-circle'].includes(s.slug)&&(data.crafts||[]).some(c=>c.station===s.id&&positive(c.duration)));
@@ -105,8 +111,8 @@ export const SCAVENGING_CATEGORIES = {
   weapon:'武器',melee:'近战武器',mods:'武器配件',armor:'护甲 / 头盔',ammo:'弹药 / 投掷物',
   keys:'钥匙 / 门卡',gear:'背包 / 装备',containers:'容器',poster:'海报',other:'其他'
 };
-export const DEFAULT_SCAVENGING_CATEGORIES = ['barter','food','intelligence','medical'];
-export const SCAVENGING_SELECTION_VERSION = 3;
+export const DEFAULT_SCAVENGING_CATEGORIES = ['barter','food','intelligence'];
+export const SCAVENGING_SELECTION_VERSION = 4;
 export function normalizeScavengingCategories(selected) {
   return Array.isArray(selected)?[...new Set(selected.filter(k=>Object.hasOwn(SCAVENGING_CATEGORIES,k)))]:[...DEFAULT_SCAVENGING_CATEGORIES];
 }
@@ -117,6 +123,7 @@ export function migrateScavengingCategories(selected, revision = 0) {
   // Update recognized old defaults once; preserve deliberate custom selections.
   if(revision<2&&(matches([...previous,'poster'])||(!revision&&matches(previous))))return [...DEFAULT_SCAVENGING_CATEGORIES];
   if(revision<3&&matches(['barter','food','intelligence','medical','poster']))return [...DEFAULT_SCAVENGING_CATEGORIES];
+  if(revision<4&&matches(['barter','food','intelligence','medical']))return [...DEFAULT_SCAVENGING_CATEGORIES];
   return types;
 }
 // Disjoint browsing categories. Special equipment and maps stay outside quicklook.
@@ -233,12 +240,20 @@ export function feeBasePrice(item, data) {
   return positive(total)?total:null;
 }
 export const lowOfferCount = item => Number.isFinite(item.offers) && item.offers >= 0 && item.offers < 10;
-export function isShortOpportunity(row, trend) {
-  return Boolean(trend?.short && row.status!=='报价延迟' &&
-    (row.kind==='loot' ? row.channel==='跳蚤' && positive(row.fleaNet) : positive(row.profit)));
-}
-export function isPriceOpportunity(row, trend) {
-  return Boolean((trend?.short || trend?.watch) && ['可参考','报价延迟'].includes(row.status) &&
+export function isShortOpportunity(row, trend, now = Date.now()) { return isPriceOpportunity(row,trend,now); }
+export function isPriceOpportunity(row, trend, now = Date.now()) {
+  const scan=Date.parse(row.item?.scan),until=Date.parse(trend?.validUntil);
+  // A delayed sale quote can fit the signal window. Delayed material costs
+  // still disqualify a trade; its status can represent either source of delay.
+  const delayedMaterials=row.recipe?.some(m=>{
+    if(m.tool||!m.flea)return false;
+    const materialScan=Date.parse(m.item?.scan);
+    return m.status!=='可参考'||!Number.isFinite(materialScan)||materialScan>now+60000||now-materialScan>FRESH_MS;
+  });
+  return Boolean(trend?.short && trend.state==='confirmed' && positive(trend.extraNet) &&
+    Number.isFinite(until) && now<=until && Number.isFinite(scan) && scan<=now+60000 &&
+    now-scan<=SIGNAL_RULES.quoteMaxAge && scan===Date.parse(trend.quoteAt) && row.item.price===trend.currentPrice &&
+    row.item.offers>=SIGNAL_RULES.minOffers && ['可参考','报价延迟'].includes(row.status) && !delayedMaterials && row.execution?.executable!==false &&
     (row.kind==='loot' ? row.channel==='跳蚤' && positive(row.fleaNet) : positive(row.profit)));
 }
 export function quoteStatus(i, data, options = {}, now = Date.now()) {
@@ -322,34 +337,216 @@ export function isExcluded(item,options={}) {
   if(isEventItem(item))return !options.includeEvents;
   return Boolean(item.excluded);
 }
-export function procurement(item, data, options = {}, now = Date.now()) {
-  const status=quoteStatus(item,data,{...options,allowDelayed:options.allowDelayedTrades===true},now);
-  let best = ['可参考','报价延迟'].includes(status) ? {cost:item.price,source:'跳蚤',flea:true,status} : null;
-  for (const offer of item.buy || []) {
-    if (!positive(offer.priceRUB) || !['RUB','USD','EUR'].includes(offer.currency)) continue;
-    if (!options.maxProgress && (options.traderLevels?.[offer.trader] ?? -1) < offer.minTraderLevel) continue;
-    if (!options.maxProgress && offer.taskUnlock && !options.completedTasks?.includes(offer.taskUnlock)) continue;
-    if (offer.gameEditions?.length && !offer.gameEditions.includes(options.edition)) continue;
-    if (!best || offer.priceRUB < best.cost) best={cost:offer.priceRUB,source:data.traders[offer.trader]?.name||'商人',flea:false};
+function purchaseConditions(item,offer,data,options,flea=false) {
+  const missing=[],full=options.maxProgress||(!options.progressConfigured&&options.maxProgress!==false&&!options.traderLevels);
+  if(isEventItem(item)&&!options.includeEvents)missing.push('活动物品未启用');
+  if(flea){
+    const required=Math.max(data.flea.minPlayerLevel||15,item.fleaLevel||0);
+    if(!full&&(!options.playerLevel||options.playerLevel<required))missing.push(`跳蚤需要角色等级 ${required}`);
+  }else{
+    const level=Math.max(1,Number(offer.minTraderLevel)||1);
+    if(!sourceLevelAvailable(options.traderLevels,offer.trader,level,options))missing.push(`${data.traders[offer.trader]?.name||'商人'} LL${level}`);
+    if(!full&&offer.taskUnlock&&!options.completedTasks?.includes(offer.taskUnlock))missing.push(`任务待完成：${data.tasks?.[offer.taskUnlock]?.name||offer.taskUnlock}`);
+    if(offer.gameEditions?.length&&!offer.gameEditions.includes(options.edition))missing.push('版本资格待确认');
   }
-  return best;
+  return missing;
+}
+const knownBuyLimit=value=>positive(value)?Math.floor(value):null;
+const canonicalValue=value=>Array.isArray(value)?value.map(canonicalValue):value&&typeof value==='object'?
+  Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonicalValue(value[key])])):value;
+function groupMaterialRequirements(reqs) {
+  const groups=new Map();
+  for(const req of reqs||[]){
+    const attributes=canonicalValue(Object.fromEntries(Object.entries(req.attributes||{}).filter(([key,value])=>key!=='tool'||value))),
+      key=JSON.stringify([req.item,attributes]),old=groups.get(key);
+    groups.set(key,{...req,attributes,count:positive(req.count)&&(!old||positive(old.count))?req.count+(old?.count||0):null});
+  }
+  return [...groups.values()];
+}
+function combineFleaQuantities(groups) {
+  const quantities=new Map();
+  for(const group of groups)for(const entry of group||[]){
+    if(positive(entry.count))quantities.set(entry.itemId,(quantities.get(entry.itemId)||0)+entry.count);
+  }
+  return [...quantities].map(([itemId,count])=>({itemId,count}));
+}
+function quoteCostMetadata(fleaQuantities=[],context=fleaQuantities) {
+  const quantities=combineFleaQuantities([fleaQuantities]),totals=new Map(combineFleaQuantities([context]).map(q=>[q.itemId,q.count]));
+  const bulkDepthUnknown=quantities.some(q=>(totals.get(q.itemId)??q.count)>1);
+  return {costBasis:'quote-estimate',bulkDepthUnknown};
+}
+function directPurchases(item,data,options,now,need=1) {
+  const routes=[];
+  if(data.flea.enabled&&!item.types.includes('noFlea')){
+    const status=quoteStatus(item,data,{...options,playerLevel:undefined,allowDelayed:options.allowDelayedTrades===true},now);
+    const priced=['可参考','报价延迟'].includes(status),missing=purchaseConditions(item,{},data,options,true);
+    routes.push({id:`flea-${item.id}`,itemId:item.id,kind:'flea',label:'跳蚤',cost:priced?item.price*need:null,unitCost:priced?item.price:null,
+      outputCount:1,batches:need,receivedCount:need,eligible:missing.length===0,missing,quoteAt:priced?new Date(item.scan).toISOString():null,
+      buyLimit:null,materials:[],incomplete:!priced,notes:priced?['未确认实际库存和报价深度']:['跳蚤'+status],usage:[],
+      fleaQuantities:[{itemId:item.id,count:need}]});
+  }
+  for(const [index,offer] of (item.buy||[]).entries()){
+    const missing=purchaseConditions(item,offer,data,options),limit=knownBuyLimit(offer.buyLimit),id=`buy-${item.id}-${index}`;
+    if(limit!==null&&need>limit)missing.push(`超过已知每轮限购 ${limit} 件`);
+    const priced=positive(offer.priceRUB)&&['RUB','USD','EUR'].includes(offer.currency),label=data.traders[offer.trader]?.name||'商人';
+    routes.push({id,itemId:item.id,kind:'trader',label:`${label} 直购`,cost:priced?offer.priceRUB*need:null,unitCost:priced?offer.priceRUB:null,
+      outputCount:1,batches:need,receivedCount:need,eligible:missing.length===0,missing,quoteAt:null,buyLimit:limit,materials:[],incomplete:!priced,
+      notes:[...(priced?[]:['缺少可换算的商人报价']),...(limit===null?['每轮限购未知']:[]),'玩家本轮剩余限购与实际库存未知'],
+      usage:[{id,count:need,limit,label}],fleaQuantities:[]});
+  }
+  return routes;
+}
+export function procurement(item, data, options = {}, now = Date.now(), need = 1) {
+  if(!positive(need))return null;
+  const route=directPurchases(item,data,options,now,need).filter(r=>r.eligible&&!r.incomplete).sort((a,b)=>a.cost-b.cost||a.id.localeCompare(b.id))[0];
+  // Keep cost as a unit quote for existing callers; need only gates sources.
+  return route?{cost:route.unitCost,source:route.label.replace(/ 直购$/,''),flea:route.kind==='flea',
+    status:route.kind==='flea'?quoteStatus(item,data,{...options,allowDelayed:options.allowDelayedTrades===true},now):undefined,
+    ...quoteCostMetadata(route.fleaQuantities)}:null;
+}
+const acquisitionIndexes=new WeakMap();
+export const ACQUISITION_LIMITS=Object.freeze({nestedBarterDepth:3,expansions:192,materialPlans:8,choicesPerMaterial:8});
+// Quantity-dependent routes are calculated per request. Only the immutable
+// snapshot's barter index is cached, so profile/time changes cannot reuse costs.
+export function collectAcquisitionRoutes(data,itemId,options={},now=Date.now()) {
+  const result={itemId,market:data.market,requestedCount:1,bestRouteId:null,routes:[]};
+  if(!data.items[itemId])return result;
+  const profile={...resolveTradingProfile(options,data),edition:options.edition||'',materialMode:'buy',allowDelayedTrades:options.allowDelayedTrades!==false};
+  let index=acquisitionIndexes.get(data);
+  if(!index){
+    index={routes:new Map(),sources:new Map()};
+    const barters=data.barters||[],byId=new Map(barters.map(b=>[b.id,b]));
+    const requirements=b=>JSON.stringify((b.requiredItems||[]).map(r=>[r.item,r.count,Object.entries(r.attributes||{}).sort()]).sort(([a],[b])=>a.localeCompare(b)));
+    for(const b of barters){
+      const id=b.offeredItem?.item;if(!index.routes.has(id))index.routes.set(id,[]);index.routes.get(id).push(b);
+      const suffix='-'+id,derived=typeof b.id==='string'&&b.id.endsWith(suffix),original=derived?byId.get(b.id.slice(0,-suffix.length)):null;
+      const box=original&&data.items[original.offeredItem?.item];
+      const shared=original&&box?.types?.includes('ammoBox')&&box.containsItems?.some(c=>c.item===id)&&
+        original.trader===b.trader&&original.minTraderLevel===b.minTraderLevel&&original.taskUnlock===b.taskUnlock&&
+        original.buyLimit===b.buyLimit&&requirements(original)===requirements(b);
+      index.sources.set(b.id,{id:shared?original.id:b.id,uncertain:derived&&!shared});
+    }
+    acquisitionIndexes.set(data,index);
+  }
+  let remaining=ACQUISITION_LIMITS.expansions;
+  const distinct=a=>[...new Set(a)];
+  const oldest=stamps=>stamps.filter(s=>Number.isFinite(Date.parse(s))).sort((a,b)=>Date.parse(a)-Date.parse(b))[0]||null;
+  const combineUsage=groups=>{
+    const merged=new Map();
+    for(const group of groups)for(const use of group||[]){
+      const old=merged.get(use.id);
+      merged.set(use.id,{...use,count:use.count+(old?.count||0),limit:old?.limit!==null&&old?.limit!==undefined?old.limit:use.limit});
+    }
+    return [...merged.values()];
+  };
+  const withUsage=(route,used)=>{
+    const exceeded=combineUsage([used,route.usage]).filter(u=>u.limit!==null&&u.count>u.limit).map(u=>`${u.label} 同一货源合计超过每轮限购 ${u.limit}`);
+    return exceeded.length?{...route,eligible:false,missing:distinct([...route.missing,...exceeded])}:route;
+  };
+  const rank=(a,b)=>Number(b.eligible&&!b.incomplete)-Number(a.eligible&&!a.incomplete)||Number(a.incomplete)-Number(b.incomplete)||
+    Number(b.eligible)-Number(a.eligible)||(a.cost??Infinity)-(b.cost??Infinity)||a.id.localeCompare(b.id);
+  const enumerate=(id,required,depth,path,used=[])=>{
+    const item=data.items[id],need=Math.ceil(required);
+    if(!item||!positive(need))return [];
+    const routes=directPurchases(item,data,profile,now,need).map(r=>withUsage(r,used)),nextPath=new Set([...path,id]);
+    // A repeated item may terminate at a cash purchase; only further barter
+    // expansion would form a cycle. Direct leaf purchases have no depth cost.
+    if(path.has(id)||depth>ACQUISITION_LIMITS.nestedBarterDepth)return routes.sort(rank);
+    for(const b of index.routes.get(id)||[]){
+      const outputCount=positive(b.offeredItem.count)?b.offeredItem.count:null;
+      const batches=outputCount?Math.ceil(need/outputCount):null,receivedCount=batches===null?null:batches*outputCount;
+      const limit=knownBuyLimit(b.buyLimit),label=data.traders[b.trader]?.name||'商人';
+      const missing=purchaseConditions(item,b,data,profile),notes=['按整批数量估算；不同路线剩余的材料未合并抵扣','仅比较已知且已估算的组合，可能还有更省的买法','玩家本轮剩余限购与实际库存未知'];
+      if(limit===null)notes.push('每轮限购未知');
+      // Upstream also exports unpacked ammo from one barter. Its buyLimit
+      // remains the number of original transactions, not the output bullets.
+      if(limit!==null&&batches>limit)missing.push(`超过已知每轮限购 ${limit} 次兑换`);
+      const source=index.sources.get(b.id);
+      if(source.uncertain){missing.push('弹药与原包装是否共用限购待确认');notes.push('未找到对应弹药包兑换，合计限购尚不明确');}
+      const usage=[{id:`barter-${source.id}`,count:batches||0,limit,label}],groups=groupMaterialRequirements(b.requiredItems);
+      const canExpand=depth<ACQUISITION_LIMITS.nestedBarterDepth&&remaining>0;
+      if(canExpand)remaining--;
+      else notes.push('更深的兑换步骤未计算，材料暂按跳蚤或商人直购比较');
+      if(!groups.length)notes.push('缺少兑换材料清单');
+      let plans=[{materials:[],usage,fleaQuantities:[],missing:[...missing],notes:[...notes],incomplete:outputCount===null||!groups.length,cost:0}];
+      const planRank=(a,b)=>Number(b.missing.length===0&&!b.incomplete)-Number(a.missing.length===0&&!a.incomplete)||
+        Number(a.incomplete)-Number(b.incomplete)||a.missing.length-b.missing.length||a.cost-b.cost||
+        a.materials.map(m=>m.sourceId).join('|').localeCompare(b.materials.map(m=>m.sourceId).join('|'));
+      for(const req of groups){
+        const count=positive(req.count)&&batches!==null?req.count*batches:null,material=data.items[req.item];
+        const constrained=Object.keys(req.attributes).length>0;
+        const extraNotes=[];
+        if(constrained)extraNotes.push('材料有等级、耐久或其他属性要求，缺少对应报价');
+        if(nextPath.has(req.item))extraNotes.push('这项材料也出现在前面的步骤中，仅比较直接购买');
+        if(!material)extraNotes.push('材料资料缺失');
+        if(!positive(count))extraNotes.push('材料数量未知');
+        const next=[];
+        for(const plan of plans){
+          const allocated=combineUsage([used,plan.usage]),directOnly=!canExpand||remaining<=0;let choices=[];
+          if(material&&positive(count)&&!constrained){
+            choices=canExpand&&remaining>0?enumerate(req.item,count,depth+1,nextPath,allocated):
+              directPurchases(material,data,profile,now,Math.ceil(count)).map(r=>withUsage(r,allocated));
+          }
+          choices=choices.sort(rank).slice(0,ACQUISITION_LIMITS.choicesPerMaterial);
+          if(!choices.length)choices=[null];
+          for(const choice of choices){
+            const materialNotes=distinct([...extraNotes,...(directOnly?['这项材料暂只比较跳蚤和商人直购']:[]),...(choice?.notes||[]),...(!choice?['材料采购支出未知']:[])]);
+            const materialMissing=[...(choice?.missing||[]),...(material&&isEventItem(material)&&!profile.includeEvents?['活动物品未启用']:[])];
+            next.push({materials:[...plan.materials,{itemId:req.item,count,unitCost:choice?.unitCost??null,cost:choice?.cost??null,
+              sourceId:choice?.id||'',sourceLabel:choice?.label||'未知来源',quoteAt:choice?.quoteAt??null,receivedCount:choice?.receivedCount??null,
+              eligible:choice?.eligible??false,missing:materialMissing,incomplete:choice?.incomplete??true,
+              steps:choice?.kind==='barter'?[{...choice,usage:undefined}]:[],notes:materialNotes,fleaQuantities:choice?.fleaQuantities||[]}],
+              usage:combineUsage([plan.usage,choice?.usage]),missing:distinct([...plan.missing,...materialMissing.map(s=>`${material?.name||req.item}：${s}`)]),
+              fleaQuantities:combineFleaQuantities([plan.fleaQuantities,choice?.fleaQuantities]),
+              notes:distinct([...plan.notes,...extraNotes.map(s=>`${material?.name||req.item}：${s}`)]),
+              incomplete:plan.incomplete||!choice||choice.incomplete,cost:plan.cost+(choice?.cost??0)});
+          }
+        }
+        // Keep alternate allocations until later requirements have been priced.
+        // Thus a cheap early barter can yield to cash when it exhausts a source
+        // that a later material needs. Beam/expansion limits bound synchronous work.
+        plans=next.sort(planRank).slice(0,ACQUISITION_LIMITS.materialPlans);
+      }
+      const plan=plans.sort(planRank)[0],incomplete=plan.incomplete||!positive(plan.cost),cost=incomplete?null:plan.cost;
+      const route={id:`barter-${b.id}`,itemId:id,kind:'barter',label:`${label} 兑换`,cost,
+        unitCost:cost!==null&&receivedCount?cost/receivedCount:null,outputCount,batches,receivedCount,
+        eligible:plan.missing.length===0,missing:plan.missing,quoteAt:oldest(plan.materials.map(m=>m.quoteAt)),buyLimit:limit,
+        materials:plan.materials,incomplete,notes:plan.notes,usage:plan.usage,fleaQuantities:plan.fleaQuantities};
+      routes.push(withUsage(route,used));
+    }
+    return routes.sort(rank);
+  };
+  const publicRoute=(route,context=route.fleaQuantities)=>{
+    const {usage,fleaQuantities,...fields}=route;
+    return {...fields,...quoteCostMetadata(fleaQuantities,context),materials:(route.materials||[]).map(material=>{
+      const {fleaQuantities:materialQuantities,...materialFields}=material;
+      return {...materialFields,...quoteCostMetadata(materialQuantities,context),steps:material.steps.map(step=>publicRoute(step,context))};
+    })};
+  };
+  result.routes=enumerate(itemId,1,0,new Set()).map(route=>publicRoute(route));
+  result.bestRouteId=result.routes.find(r=>r.eligible&&!r.incomplete&&positive(r.cost))?.id||null;
+  return result;
 }
 function materials(reqs, data, options, now) {
   const result = [];
-  for (const r of reqs || []) {
+  for (const r of groupMaterialRequirements(reqs)) {
     const item = data.items[r.item];
     if (!item || isExcluded(item,options) || !positive(r.count)) return null;
     const attr = r.attributes || {};
     // Level-specific dogtags, functional assemblies, etc. need a state-aware quote.
     if (Object.keys(attr).some(k => k !== 'tool')) return null;
-    const buy = procurement(item,data,options,now);
+    const buy = procurement(item,data,options,now,attr.tool?1:r.count);
     if (attr.tool) { result.push({ ...r, item, tool: true, cost: 0, capital:buy?.cost ?? null, source:buy?.source }); continue; }
     const owned = options.materialMode==='owned' ? sale(item,data,{...options,allowDelayed:options.allowDelayedTrades===true},1,now) : null;
     const unitCost = owned ? owned.net : buy?.cost;
     if (!positive(unitCost)) return null;
     result.push({ ...r, item, tool: false, unitCost, cost: unitCost * r.count, source:owned?'已有材料可卖净值':buy.source, flea:owned?owned.channel==='跳蚤':buy.flea, status:owned?owned.status:buy.status });
   }
-  return result;
+  const fleaQuantities=options.materialMode==='owned'?[]:result.filter(m=>!m.tool&&m.flea).map(m=>({itemId:m.item.id,count:m.count}));
+  return result.map(material=>{
+    const metadata=quoteCostMetadata(options.materialMode!=='owned'&&!material.tool&&material.flea?[{itemId:material.item.id,count:material.count}]:[],fleaQuantities);
+    return {...material,...metadata};
+  });
 }
 export function executionStatus(row, data, options = {}) {
   const missing = [];
@@ -370,10 +567,43 @@ function sourceLevelAvailable(levels,id,required,options) {
   if(options.maxProgress || (!levels && options.maxProgress!==false && !options.progressConfigured))return true;
   return (levels?.[id]??0)>=Math.max(1,Number(required)||1);
 }
+function flipAmounts(net,purchase) {
+  const cost=positive(purchase)?purchase:null,profit=Number.isFinite(net)&&cost!==null?net-cost:null;
+  const roi=profit!==null&&Number.isFinite(profit)?profit/cost:null;
+  return {purchase:cost,profit:Number.isFinite(profit)?profit:null,roi:Number.isFinite(roi)?roi:null};
+}
+function flipUnitAmounts(row) {
+  const unit=value=>positive(row.count)&&Number.isFinite(value)&&Number.isFinite(value/row.count)?value/row.count:null;
+  const unitPurchase=unit(row.purchase),unitProfit=unit(row.profit),unitNet=unit(row.net);
+  const chargedFee=row.channel==='跳蚤'?row.fee:Number.isFinite(row.net)?0:null,unitFee=unit(chargedFee);
+  const roi=positive(unitPurchase)&&unitProfit!==null?unitProfit/unitPurchase:null,unitTotalCost=unitPurchase!==null&&unitFee!==null?unitPurchase+unitFee:null;
+  return {unitPurchase,unitProfit,unitNet,unitFee,unitTotalCost:Number.isFinite(unitTotalCost)?unitTotalCost:null,roi:Number.isFinite(roi)?roi:null};
+}
+function barterMaterialCount(requirements) {
+  const consumed=groupMaterialRequirements(requirements).filter(r=>!r.attributes.tool);
+  return consumed.length===1&&positive(consumed[0].count)?consumed[0].count:null;
+}
+function breakEvenMaterials(row) {
+  const total=Number.isFinite(row.net)?row.net:null,unit=total!==null&&positive(row.singleMaterialCount)?total/row.singleMaterialCount:null;
+  return {breakEvenMaterialTotal:total,breakEvenMaterialUnitPrice:Number.isFinite(unit)?unit:null};
+}
+function barterMaterialConditions(requirements,data,options,now) {
+  const missing=[];
+  for(const req of groupMaterialRequirements(requirements)){
+    const item=data.items[req.item],name=item?.name||req.item;
+    if(!item){missing.push(`材料资料待确认：${name}`);continue;}
+    if(!positive(req.count)){missing.push(`材料数量待确认：${name}`);continue;}
+    if(Object.keys(req.attributes).some(key=>key!=='tool'))missing.push(`材料属性要求待确认：${name}`);
+    if(req.attributes.tool||options.materialMode==='owned')continue;
+    const routes=directPurchases(item,data,options,now,req.count);
+    if(!routes.some(route=>route.eligible))missing.push(`材料采购条件未满足：${name}`);
+  }
+  return [...new Set(missing)];
+}
 export function collectFlips(data, options = {}, now = Date.now()) {
   const rows = [];
   if (data.flea.foundInRaidRequired) return rows;
-  const add = (id, item, purchase, trader, level, limit, task, recipe, count = 1, editions = []) => {
+  const add = (id, item, purchase, trader, level, limit, task, recipe, count = 1, editions = [], requirements = []) => {
     if(!sourceLevelAvailable(options.traderLevels,trader,level,options))return;
     // A trader preset is an acquisition route for the same weapon. Use its
     // standard complete-gun quote, not a stripped receiver or a rare build quote.
@@ -393,14 +623,25 @@ export function collectFlips(data, options = {}, now = Date.now()) {
     const s=sale(item,data,tradeOptions,count,now);
     const useTrader=s.status==='等级不足'&&Number.isFinite(s.traderNet);
     const net=useTrader?s.traderNet:s.fleaNet;
-    const profit=Number.isFinite(net)&&Number.isFinite(purchase)?net-purchase:null;
+    const amounts=flipAmounts(net,purchase),profit=amounts.profit;
     if(!options.includeUnavailable&&(!Number.isFinite(profit)||(!options.includeLosses&&!positive(profit))))return;
-    const row={ id, kind: 'flip', item, ...s, channel:useTrader?s.channel:'跳蚤', net, count, purchase, profit, roi:positive(purchase)&&profit!==null?profit/purchase:null,
+    const row={ id, market:data.market, kind: 'flip', item, ...s, channel:useTrader?s.channel:'跳蚤', net, count, ...amounts,
       trader: data.traders[trader] || { id:trader, name: '未知商人' }, level, limit, task, recipe, editions, isBarter:id.startsWith('barter-') };
+    const fleaQuantities=options.materialMode==='owned'?[]:(recipe||[]).filter(m=>!m.tool&&m.flea).map(m=>({itemId:m.item.id,count:m.count}));
+    Object.assign(row,quoteCostMetadata(fleaQuantities));
+    if(row.isBarter){
+      row.singleMaterialCount=barterMaterialCount(requirements);
+      Object.assign(row,breakEvenMaterials(row));
+    }
+    Object.assign(row,flipUnitAmounts(row));
     row.eventOnly=Boolean(isEventItem(item)||recipe?.some(m=>isEventItem(m.item)));
     if(s.status==='可参考'&&recipe?.some(m=>!m.tool&&m.flea&&m.status==='报价延迟'))row.status='报价延迟';
     row.quoteAt=oldestQuote(row);
     row.execution=executionStatus(row,data,options);
+    if(row.isBarter){
+      row.execution.missing=[...new Set([...row.execution.missing,...barterMaterialConditions(requirements,data,options,now)])];
+      row.execution.executable=row.execution.missing.length===0;
+    }
     if (!options.onlyExecutable || row.execution.executable) rows.push(row);
   };
   for (const item of values(data.items)) {
@@ -416,9 +657,9 @@ export function collectFlips(data, options = {}, now = Date.now()) {
     const recipe = materials(b.requiredItems, data, options, now);
     if (!recipe && !options.includeUnavailable) continue;
     const purchase = recipe?recipe.reduce((sum, r) => sum + r.cost, 0):null;
-    if (positive(purchase)||options.includeUnavailable) add('barter-' + b.id, item, purchase, b.trader, b.minTraderLevel, b.buyLimit, b.taskUnlock, recipe, b.offeredItem.count,b.gameEditions || []);
+    if (positive(purchase)||options.includeUnavailable) add('barter-' + b.id, item, purchase, b.trader, b.minTraderLevel, b.buyLimit, b.taskUnlock, recipe, b.offeredItem.count,b.gameEditions || [],b.requiredItems);
   }
-  return rows.sort((a,b)=>(b.profit??-Infinity)-(a.profit??-Infinity)||a.id.localeCompare(b.id));
+  return rows.sort((a,b)=>(b.unitProfit??-Infinity)-(a.unitProfit??-Infinity)||a.id.localeCompare(b.id));
 }
 export function collectCrafts(data, options = {}, now = Date.now()) {
   const rows = [];
@@ -456,70 +697,131 @@ const median = a => {
   const s = [...a].sort((x, y) => x - y); if (!s.length) return null;
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
+export function historyPointSource(point){
+  if(Object.hasOwn(point,'offerCountMin')||Object.hasOwn(point,'offerCountAvg'))return 0;
+  if([0,1,2,3].includes(point.source))return point.source;
+  return Object.hasOwn(point,'offerCount')?2:3;
+}
 function cleanHistory(points,item,now) {
   const current={priceMin:item.price,timestamp:Date.parse(item.scan),offerCount:item.offers};
   return [...new Map([...(points||[]),current].filter(p=>positive(p.priceMin)&&Number.isFinite(p.timestamp)&&p.timestamp<=now+60000)
     .map(p=>[p.timestamp,p])).values()].sort((a,b)=>a.timestamp-b.timestamp);
 }
-// Keep original scan times, never fetch times. Older observations are thinned to
-// one real scan per hour (15 minutes for the latest 6h), bounding the wire payload.
+// Confirmation keeps distinct source scans, including failed observations which
+// break a streak. Only the older baseline is thinned; fetch time is never a scan.
 export function mergeRecentQuotes(recent,item,now=Date.now()) {
-  const current=[Date.parse(item.scan),item.price,item.offers];
-  // Legacy two-column summaries had already excluded scans with fewer than 3
-  // offers. Unknown counts in new raw observations are not treated as evidence.
-  const scans=[...new Map([...(recent||[]),current].map(p=>[p[0],p[1],p.length===2?3:p[2]]).filter(([time,price,offers])=>
-    Number.isFinite(time)&&time>=now-36*FRESH_MS&&time<=now+60000&&positive(price)&&offers>=3)
-    .map(p=>[p[0],p])).values()].sort((a,b)=>a[0]-b[0]);
+  // Provenance: 0 = baseline only, 1 = observed snapshot scan, 2 = an original
+  // upstream history row, 3 = an unknown/conflicting historical observation.
+  // Missing offer counts never become confirmation data.
+  const current=[Date.parse(item.scan),item.price,item.offers,1],byScan=new Map();
+  // Legacy two-column samples remain usable as >=3-offer baseline evidence,
+  // but can never supply the >=10 offers required for confirmation.
+  for(const source of [...(recent||[]),current]){
+    const p=[source[0],source[1],source.length===2?3:source[2],[1,2,3].includes(source[3])?source[3]:0];
+    if(!Number.isFinite(p[0])||p[0]<now-36*FRESH_MS||p[0]>now+60000)continue;
+    const old=byScan.get(p[0]);
+    // Unknown/conflicting evidence stays a barrier for this source timestamp,
+    // including the current scan. The item's displayed quote is not changed.
+    if(p[3]===3||old?.[3]===3||old&&old[3]&&p[3]&&(old[1]!==p[1]||old[2]!==p[2])){
+      byScan.set(p[0],[p[0],null,null,3]);continue;
+    }
+    // A raw history row can certify the same observation already seen live.
+    // Keep that certificate through later snapshot merges, counting it once.
+    if(old&&[1,2].includes(old[3])&&[1,2].includes(p[3])&&(old[3]===2||p[3]===2)&&
+      positive(p[1])&&Number.isFinite(p[2])&&old[1]===p[1]&&old[2]===p[2]){
+      byScan.set(p[0],[p[0],p[1],p[2],2]);continue;
+    }
+    if(old?.[3]===1&&p[3]!==1||old?.[3]&&p[3]===0)continue;
+    byScan.set(p[0],p);
+  }
+  const scans=[...byScan.values()].sort((a,b)=>a[0]-b[0]);
   const buckets=new Map();
-  for(const p of scans){const period=p[0]>=now-6*FRESH_MS?15*60000:FRESH_MS;buckets.set(`${period}:${Math.floor(p[0]/period)}`,p);}
-  return [...buckets.values()].sort((a,b)=>a[0]-b[0]);
+  for(const p of scans)if(p[0]<now-SIGNAL_RULES.historyObservationWindow&&positive(p[1])&&p[2]>=3)buckets.set(Math.floor(p[0]/FRESH_MS),p);
+  // A suffix preserves every intervening failure; truncation can only reduce
+  // the available span, never join observations across a removed middle gap.
+  const observations=scans.filter(p=>p[0]>=now-SIGNAL_RULES.historyObservationWindow).slice(-SIGNAL_RULES.maxRecentScans);
+  return [...buckets.values(),...observations].sort((a,b)=>a[0]-b[0]);
 }
 // Price-only evidence: user-specific fees are still calculated on the device.
-export function summarizeHistory(points,item,now=Date.now()) {
+export function summarizeHistory(points,item,now=Date.now(),historyAt=now) {
   const day=86400000,clean=cleanHistory(points,item,now),completeDay=Math.floor(now/day)*day;
   const daily=new Map();
   for(const p of clean)if(p.timestamp>=completeDay-30*day&&p.timestamp<completeDay&&p.offerCount>=3){
     const k=Math.floor(p.timestamp/day);if(!daily.has(k))daily.set(k,[]);daily.get(k).push(p.priceMin);
   }
-  return {version:3,at:now,
-    recent:mergeRecentQuotes(clean.map(p=>[p.timestamp,p.priceMin,p.offerCount]),item,now),
+  return {version:5,historyVersion:5,provenanceVersion:SIGNAL_PROVENANCE_VERSION,at:Number.isFinite(historyAt)?historyAt:null,
+    recent:mergeRecentQuotes((points||[]).map(p=>[p.timestamp,p.priceMin,p.offerCount,
+      p.timestamp>=now-30*day?historyPointSource(p):0]),item,now),
     daily:[...daily].map(([date,prices])=>[date,median(prices)])};
 }
 export function analyzeHistorySummary(summary,item,data,options={},now=Date.now()) {
+  summary=summary||{};
   const day=86400000,today=Math.floor(now/day),recent=mergeRecentQuotes(summary.recent,item,now);
-  const daily=(summary.daily||[]).filter(([date,price])=>date>=today-7&&date<today&&positive(price));
+  const daily=[...new Map((summary.daily||[]).filter(([date,price])=>date>=today-7&&date<today&&positive(price))).entries()];
   const weekly=daily.map(([,price])=>price).sort((a,b)=>a-b),base=median(weekly),days=weekly.length;
   const hourly=new Map();
-  for(const [time,price] of recent)if(time>=now-30*FRESH_MS&&time<=now-6*FRESH_MS){
+  for(const [time,price,offers] of recent)if(time>=now-30*FRESH_MS&&time<=now-6*FRESH_MS&&positive(price)&&offers>=3){
     const key=Math.floor(time/FRESH_MS);if(!hourly.has(key))hourly.set(key,[]);hourly.get(key).push(price);
   }
   const hours=[...hourly.keys()].sort((a,b)=>a-b),dayPrices=[...hourly.values()].map(median).sort((a,b)=>a-b),priorDay=median(dayPrices);
   const change7=base?item.price/base-1:null,change24=priorDay?item.price/priorDay-1:null;
   const feeAt=price=>fleaFee(feeBasePrice(item,data),price,data.flea,options.intelligence||0,options.management||0);
   const fee=feeAt(item.price),currentNet=fee===null?null:item.price-fee;
-  const traderFloor=Math.max(0,...(item.sell||[]).map(b=>b.priceRUB||0));
-  const status=quoteStatus(item,data,{...options,allowDelayed:true},now),validQuote=['可参考','报价延迟'].includes(status)&&item.offers>=3;
+  const traderFloor=Math.max(0,...(item.sell||[]).map(b=>positive(b.priceRUB)?b.priceRUB:0));
+  const scan=Date.parse(item.scan),status=quoteStatus(item,data,{...options,allowDelayed:true},now);
+  const fresh=Number.isFinite(scan)&&scan<=now+60000&&now-scan<=SIGNAL_RULES.quoteMaxAge;
+  const validQuote=['可参考','报价延迟'].includes(status)&&fresh&&item.offers>=SIGNAL_RULES.minOffers&&!isExcluded(item,options);
   const windows=[
-    {window:'7d',baseline:base,change:change7,prices:weekly,threshold:.15,netThreshold:.1,upperMargin:1,covered:days>=3&&daily.some(([date])=>date>=today-2)&&now-summary.at<=day},
-    {window:'24h',baseline:priorDay,change:change24,prices:dayPrices,threshold:.3,netThreshold:.2,upperMargin:1.1,
+    {window:'7d',baseline:base,change:change7,prices:weekly,threshold:.15,exitThreshold:.10,netThreshold:.10,exitNetThreshold:.05,upperMargin:1,exitUpperMargin:1,
+      covered:days>=3&&daily.some(([date])=>date>=today-2)},
+    {window:'24h',baseline:priorDay,change:change24,prices:dayPrices,threshold:.30,exitThreshold:.20,netThreshold:.20,exitNetThreshold:.10,upperMargin:1.10,exitUpperMargin:1.03,
       covered:hours.length>=6&&hours.at(-1)-hours[0]>=12&&hours[0]*FRESH_MS<=now-18*FRESH_MS&&hours.at(-1)*FRESH_MS>=now-12*FRESH_MS}
   ];
+  const confirmationModes=[
+    {mode:'fast',window:SIGNAL_RULES.observationWindow,gap:SIGNAL_RULES.maxGap,span:SIGNAL_RULES.minSpan},
+    {mode:'history',window:SIGNAL_RULES.historyObservationWindow,gap:SIGNAL_RULES.historyMaxGap,span:SIGNAL_RULES.historyMinSpan}
+  ];
   const candidates=windows.flatMap(w=>{
-    if(!w.covered||!validQuote||w.change<w.threshold||currentNet===null)return [];
+    if(!w.covered||!validQuote||currentNet===null)return [];
     const baseFee=feeAt(w.baseline);if(baseFee===null)return [];
     const baseNet=Math.max(w.baseline-baseFee,traderFloor),extraNet=currentNet-baseNet;
-    // A daily rise must also clear the recent upper range, not just rebound
-    // from a low median. The weekly window keeps its established sensitivity.
-    const highPrice=Math.max(w.baseline*(1+w.threshold),w.prices[Math.floor((w.prices.length-1)*.75)]*w.upperMargin);
-    if(item.price+1e-6<highPrice||extraNet<Math.max(1,baseNet*w.netThreshold))return [];
-    const latest=recent.filter(([t])=>t>=now-6*FRESH_MS),high=latest.filter(([,p,n])=>p+1e-6>=highPrice&&n>=3);
-    const independent=high.length>=2&&high.at(-1)[0]-high[0][0]>=15*60000;
-    const confirmed=status==='可参考'&&item.offers>=10&&independent&&latest.slice(-2).every(([,p,n])=>p+1e-6>=highPrice&&n>=3);
-    return [{...w,extraNet,confirmed}];
-  }).sort((a,b)=>Number(b.confirmed)-Number(a.confirmed)||b.extraNet-a.extraNet);
+    // MAD describes only the pre-rise baseline. With too few daily samples it
+    // stays unknown; it is neither a confidence percentage nor a volume proxy.
+    const mad=w.prices.length>=5?median(w.prices.map(p=>Math.abs(p-w.baseline))):null;
+    const upper=w.prices[Math.floor((w.prices.length-1)*.75)];
+    const entryPrice=Math.max(w.baseline*(1+w.threshold),upper*w.upperMargin,w.baseline+2*(mad??0));
+    const exitPrice=Math.max(w.baseline*(1+w.exitThreshold),upper*w.exitUpperMargin,w.baseline+(mad??0));
+    const passes=(price,offers,active)=>{
+      if(!positive(price)||!Number.isFinite(offers)||offers<SIGNAL_RULES.minOffers)return false;
+      const fee=feeAt(price);if(fee===null)return false;
+      const gain=price-fee-baseNet;
+      return gain>0&&price+1e-6>=(active?exitPrice:entryPrice)&&gain>=Math.max(1,baseNet*(active?w.exitNetThreshold:w.netThreshold));
+    };
+    return confirmationModes.flatMap(mode=>{
+      let streak=[],counted=[],confirmed=false,previous=null;
+      for(const p of recent.filter(([time,,,source])=>[1,2,3].includes(source)&&time>=now-mode.window&&time<=scan)){
+        if(previous!==null&&p[0]-previous>mode.gap){streak=[];counted=[];confirmed=false;}
+        if(p[3]===3||!passes(p[1],p[2],confirmed)){streak=[];counted=[];confirmed=false;}
+        else{
+          streak.push(p);
+          // History insertion time and item.scan need not be identical. Nearby
+          // rows cannot inflate the required count through two source clocks.
+          if(!counted.length||p[0]-counted.at(-1)[0]>=SIGNAL_RULES.minSampleSpacing)counted.push(p);
+          if(counted.length>=SIGNAL_RULES.minScans&&p[0]-streak[0][0]>=mode.span)confirmed=true;
+        }
+        previous=p[0];
+      }
+      // Both saved upstream scans and raw history rows are real observations.
+      // The longer window must not depend on which endpoint supplied them.
+      if(previous!==scan||!streak.length||!positive(extraNet))return [];
+      const baselineChange=w.window==='24h'?recent.flatMap(([time])=>[time+6*FRESH_MS,time+30*FRESH_MS]).filter(time=>time>now):[];
+      const validUntil=Math.min(scan+SIGNAL_RULES.quoteMaxAge,(today+1)*day,streak[0][0]+mode.window,...baselineChange);
+      return [{...w,mode:mode.mode,extraNet,confirmed,mad,confirmations:counted.length,span:scan-streak[0][0],validUntil}];
+    });
+  }).sort((a,b)=>Number(b.confirmed)-Number(a.confirmed)||b.extraNet-a.extraNet||b.span-a.span);
   const rise=candidates[0],short=Boolean(rise?.confirmed),watch=Boolean(rise&&!short);
-  const reason=short?'高价已由独立报价复核':watch?(item.offers<10?'报价较少，等待复核':status==='报价延迟'?'等待新报价复核':'等待第二次高价复核'):
-    days<3&&hours.length<6?'历史覆盖不足':'当前未明显高于近期常态';
+  const reason=short?'多次真实采样已复核高价和税后增收':watch?'观察中，等待更多真实采样':
+    !fresh?'报价超过150分钟或时间无效':item.offers<SIGNAL_RULES.minOffers?'有效报价少于10条':!windows.some(w=>w.covered)?'历史覆盖不足':'当前未满足持续上涨条件';
   const stackCount=options.stack==='full'?(item.stack||1):1;
   const historicalSlots=(summary.daily||[]).filter(([date])=>date>=today-30&&date<today).map(([,price])=>{
     const fee=fleaFee(feeBasePrice(item,data),price,data.flea,options.intelligence||0,options.management||0,stackCount);
@@ -530,10 +832,26 @@ export function analyzeHistorySummary(summary,item,data,options={},now=Date.now(
   const currentSlot=currentFee===null?0:(item.price*stackCount-currentFee)/(item.width*item.height);
   const long=historicalSlots.length>=24&&stableDays/historicalSlots.length>=.8&&lowerQuartile>=LONG_TERM_SLOT_MIN&&currentSlot>=LONG_TERM_SLOT_MIN&&
     ['可参考','报价延迟'].includes(quoteStatus(item,data,{...options,allowDelayed:true},now))&&!item.excluded;
-  return {short,watch,long,baseline:base,premium:change7,reference7:base,change7,extraNet:rise?.extraNet??null,priorDay,change24,days,confirmations:recent.filter(([t])=>t>=now-6*FRESH_MS).length,
+  return {short,watch,state:short?'confirmed':watch?'watch':'normal',long,baseline:base,premium:change7,reference7:base,change7,extraNet:rise?.extraNet??null,priorDay,change24,days,confirmations:rise?.confirmations??0,
+    confirmationMode:rise?.mode??null,confirmationSpanMs:rise?.span??0,baselineMad:rise?.mad??null,currentPrice:item.price,quoteAt:Number.isFinite(scan)?new Date(scan).toISOString():null,
+    validUntil:rise?new Date(rise.validUntil).toISOString():null,
     riseWindow:rise?.window??null,riseBaseline:rise?.baseline??null,riseChange:rise?.change??null,reason,
     longDays:historicalSlots.length,lowerQuartile,longMedian:median(historicalSlots),
     longReason:long?'30日价格按现行费率回算：至少24日有效，至少80%日期每格净值达到3万。不是历史实际成交利润。':`30日高值观察 ${historicalSlots.length}/30 天；当前尚未满足每格3万的稳定高值条件。`,points:[]};
+}
+export function collectSellRecommendations(data, signals, options = {}, now = Date.now()) {
+  const profile=resolveTradingProfile(options,data),rows=[];
+  for(const item of values(data.items)){
+    if(isExcluded(item,profile)||!['barter','intelligence','food'].includes(scavengingCategory(item))||
+      !Number.isFinite(item.price)||item.price<50000||item.price>200000)continue;
+    const entry=signals?.entries?.[item.id];if(!entry?.summary)continue;
+    const trend=analyzeHistorySummary(entry.summary,item,data,profile,now);
+    const sold=sale(item,data,{...profile,allowDelayed:true},1,now),row={item,...sold,kind:'loot'};
+    if(!isPriceOpportunity(row,trend,now))continue;
+    rows.push({itemId:item.id,item,price:item.price,net:sold.fleaNet,fee:sold.fee,extraNet:trend.extraNet,
+      change:trend.riseChange,channel:'跳蚤',quoteAt:trend.quoteAt,reason:trend.reason});
+  }
+  return rows.sort((a,b)=>b.extraNet-a.extraNet||a.itemId.localeCompare(b.itemId)).slice(0,10);
 }
 export function analyzeHistory(points,item,data,options={},now=Date.now()) {
   return {...analyzeHistorySummary(summarizeHistory(points,item,now),item,data,options,now),points:cleanHistory(points,item,now).filter(p=>p.timestamp>=now-30*86400000).slice(-600)};
@@ -545,7 +863,8 @@ export function scenario(row,data,options={},price=row.item.price) {
   const fleaNet=price*row.count-fee;
   const net=row.kind==='flip'?fleaNet:Math.max(fleaNet,row.traderNet || 0);
   const profit=row.kind==='loot'?net:Number.isFinite(row.purchase)?net-row.purchase-(row.fuel||0):null;
-  return {price,fee,net,profit,hourly:row.hours&&profit!==null?profit/row.hours:null,slotValue:net/(row.item.width*row.item.height)};
+  const result={price,fee,net,profit,hourly:row.hours&&profit!==null?profit/row.hours:null,slotValue:net/(row.item.width*row.item.height)};
+  return row.kind==='flip'?{...result,...flipUnitAmounts({...row,...result,channel:'跳蚤'})}:result;
 }
 export function profitStability(records,row,data,options={},now=Date.now()) {
   const expected=JSON.stringify([MODEL_VERSION,data.flea.sellOfferFeeRate,data.flea.sellRequirementFeeRate,feeBasePrice(row.item,data),row.count,row.seconds||0,

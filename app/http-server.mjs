@@ -30,7 +30,19 @@ export function secureRequest(request,trustLoopbackProxy=false) {
   return Boolean(request.socket.encrypted||(trustLoopbackProxy&&['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress)&&request.headers['x-forwarded-proto']==='https'));
 }
 
-export function createRadarServer(store,files,{trustLoopbackProxy=false,adminHandler,accountHandler,commentsHandler,imageHandler}={}) {
+function securityHeaders(pathname,secure){
+  const headers={'x-content-type-options':'nosniff','referrer-policy':'strict-origin-when-cross-origin','x-frame-options':'DENY',
+    'content-security-policy':"default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    'permissions-policy':'camera=(), microphone=(), geolocation=()','cache-control':'no-store'};
+  if(secure)headers['strict-transport-security']='max-age=31536000';
+  if(pathname==='/admin'||pathname.startsWith('/admin/')){
+    headers['content-security-policy']="default-src 'self'; img-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; object-src 'none'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    headers['referrer-policy']='no-referrer';headers['x-robots-tag']='noindex, nofollow';
+  }
+  return headers;
+}
+
+export function createRadarServer(store,files,{trustLoopbackProxy=false,tunnelHost,adminHandler,accountHandler,commentsHandler,imageHandler}={}) {
   const assets=new Map(),publicBodies=new Map(),compressed=new Map(),compressing=new Map(),clients=new Map();let compressedBytes=0,publicBytes=0;
   function jsonResponse(text,status,headers){
     const control=headers['Cache-Control']||headers['cache-control']||'',tag=headers.ETag||headers.etag,key=status===200&&tag&&/public/.test(control)&&!/private|no-store/i.test(control)?tag:null;
@@ -62,14 +74,38 @@ export function createRadarServer(store,files,{trustLoopbackProxy=false,adminHan
     if(key)compressing.set(key,work);return work;
   }
   const server=createServer(async(req,res)=>{
+    const disconnect=new AbortController();
+    const abort=()=>disconnect.abort();
+    const closed=()=>{if(!res.writableFinished)abort();};
+    req.once('aborted',abort);res.once('close',closed);
     try{
-      const url=new URL(req.url,'http://localhost'),now=Date.now(),ip=clientAddress(req,trustLoopbackProxy);
+      const url=new URL(req.url,'http://localhost'),now=Date.now();
+      let ip=clientAddress(req,!tunnelHost&&trustLoopbackProxy),secure=secureRequest(req,!tunnelHost&&trustLoopbackProxy);
+      if(tunnelHost){
+        const host=req.headers.host?.toLowerCase(),forwarded=req.headers['cf-connecting-ip'];
+        const deny=status=>{req.resume();res.writeHead(status,{'Cache-Control':'no-store'});res.end();};
+        if(ip!=='127.0.0.1')return deny(403);
+        if(host===tunnelHost||host===tunnelHost+':443'||host===tunnelHost+':80'){
+          if(typeof forwarded!=='string'||!isIP(forwarded))return deny(403);
+          if(url.pathname==='/admin'||url.pathname.startsWith('/admin/'))return deny(404);
+          if(req.headers['x-forwarded-proto']==='http'&&['GET','HEAD'].includes(req.method)){
+            res.setHeader('Location','https://'+tunnelHost+url.pathname+url.search);return deny(308);
+          }
+          if(!secureRequest(req,true))return deny(403);
+          ip=forwarded;secure=true;
+        }else if(!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)||forwarded!==undefined)return deny(421);
+      }
+      const context={ip,signal:disconnect.signal,secure};
+      for(const [name,value] of Object.entries(securityHeaders(url.pathname,context.secure)))res.setHeader(name,value);
+      if(['TRACE','TRACK','CONNECT'].includes(req.method)){
+        res.writeHead(405,{'Content-Type':'application/json; charset=utf-8',Allow:'GET, HEAD, POST, PUT, PATCH'});
+        req.resume();return res.end(JSON.stringify({error:'请求方式无效'}));
+      }
       const media=url.pathname.startsWith('/media/'),clientKey=ip+(media?':media':':api'),rate=clients.get(clientKey);
       if(!rate||now-rate.at>60000)clients.set(clientKey,{at:now,count:1});
-      else if(++rate.count>(media?1000:300)){res.writeHead(429,{'Retry-After':'60'});return res.end('Too many requests');}
+      else if(++rate.count>(media?1000:300)){res.writeHead(429,{'Retry-After':'60','Content-Type':'application/json; charset=utf-8'});req.resume();return res.end(JSON.stringify({error:'请求过于频繁，请稍后重试'}));}
       if(clients.size>2000)for(const [key,entry] of clients)if(now-entry.at>60000||clients.size>2000)clients.delete(key);
       let body,status=200,headers;
-      const context={ip,secure:secureRequest(req,trustLoopbackProxy)};
       const directResponse=(adminHandler&&await adminHandler(req,url,context))||(accountHandler&&await accountHandler(req,url,context))||(commentsHandler&&await commentsHandler(req,url,context))||(imageHandler&&await imageHandler(req,url,context));
       if(directResponse){
         status=directResponse.status;headers=Object.fromEntries(directResponse.headers);body=Buffer.from(await directResponse.arrayBuffer());
@@ -95,12 +131,8 @@ export function createRadarServer(store,files,{trustLoopbackProxy=false,adminHan
         else{headers=response.headers;body=response.body;}
       }
       headers=Object.fromEntries(Object.entries(headers).map(([key,value])=>[key.toLowerCase(),value]));
-      headers['x-content-type-options']='nosniff';headers['referrer-policy']='strict-origin-when-cross-origin';
-      headers['x-frame-options']='DENY';
       if(url.pathname==='/admin'||url.pathname.startsWith('/admin/')){
-        headers['cache-control']='no-store';headers['x-frame-options']='DENY';
-        headers['content-security-policy']="default-src 'self'; img-src 'self' https:; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
-        headers['referrer-policy']='no-referrer';headers['x-robots-tag']='noindex, nofollow';
+        headers['cache-control']='no-store';
       }
       headers.vary=[...new Set((headers.vary||'').split(',').map(v=>v.trim()).filter(Boolean).concat('Accept-Encoding'))].join(', ');
       const encoding=acceptedEncoding(req.headers['accept-encoding']);
@@ -109,8 +141,9 @@ export function createRadarServer(store,files,{trustLoopbackProxy=false,adminHan
         body=await encode(body,encoding,key);headers['content-encoding']=encoding;
       }
       if(body&&status!==304&&!(req.method==='HEAD'&&headers['content-length']))headers['content-length']=body.length;
+      if(res.destroyed)return;
       res.writeHead(status,headers);res.end(req.method==='HEAD'||status===304?undefined:body);
-    }catch(error){if(!res.headersSent)res.writeHead(500,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'服务暂时不可用'}));console.error(error.message);}
+    }catch(error){if(res.destroyed)return;if(!res.headersSent)res.writeHead(500,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'服务暂时不可用'}));console.error(error.message);}finally{req.removeListener('aborted',abort);res.removeListener('close',closed);}
   });
   server.requestTimeout=30000;server.headersTimeout=10000;server.keepAliveTimeout=5000;
   return server;

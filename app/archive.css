@@ -103,7 +103,8 @@ body[data-page=items] #loot.list{grid-template-columns:repeat(auto-fill,minmax(m
 .kind-flip .item-picture{width:88px;height:112px}
 .kind-flip .item-name{font-size:16px}
 .kind-flip .money{gap:5px;flex-direction:column;align-items:flex-start}
-.kind-flip .money strong{font-size:clamp(22px,min(16cqw,calc(185cqw / var(--profit-length,8))),32px)}
+.kind-flip .money strong{display:inline-flex;align-items:baseline;max-width:100%;white-space:nowrap;font-size:clamp(18px,min(16cqw,calc(185cqw / var(--profit-length,8))),32px)}
+.kind-flip .profit-roi{font-size:clamp(12px,.58em,16px);font-weight:500}
 .kind-flip .route{padding:10px 22px 16px;gap:8px}
 .kind-flip .ingredients{margin:0 22px 18px;padding:12px 0 0;border-top:1px solid #ffffff12}
 
@@ -177,3 +178,82 @@ body[data-page=items] #loot.list{grid-template-columns:repeat(auto-fill,minmax(m
 }
 @media(hover:none){.card:hover{filter:none}.card:hover::after{width:7px;height:7px;opacity:.65}}
 @media(prefers-reduced-motion:reduce){.card.overview-card:hover .item-picture>img{transform:translateX(-50%)}}
+
+/* The recommendation section stays above items and folds in place. */
+.sell-strip{grid-column:1/-1;min-width:0;margin:0;padding:0 0 14px;border-bottom:1px solid var(--line)}
+.sell-toolbar{display:flex;align-items:center;gap:12px;min-height:36px;margin-bottom:8px}
+.sell-heading{flex:1;margin:0;font-size:14px;font-weight:600}
+.sell-carousel{position:relative;min-width:0}
+.sell-nav{position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:space-between;padding:0 6px;pointer-events:none}
+.sell-nav[hidden]{display:none}
+.sell-nav button,.sell-toggle{display:grid;place-items:center;width:36px;height:36px;flex:none;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);transition:background 150ms,color 150ms}
+.sell-nav button{width:40px;height:44px;pointer-events:auto}
+.sell-nav button:hover,.sell-toggle:hover{background:var(--neutral);color:var(--ink)}
+.sell-nav button:active,.sell-toggle:active{background:var(--surface)}
+.sell-nav svg{width:22px;height:22px}
+.sell-toggle svg{width:18px;height:18px}
+.sell-nav [data-sell-page="-1"] svg{transform:rotate(180deg)}
+.sell-toggle svg{transform:rotate(90deg);transition:transform 150ms ease-out}
+.sell-toggle[aria-expanded=true] svg{transform:rotate(-90deg)}
+.sell-track{display:flex;gap:12px;min-width:0;overflow-x:auto;overflow-y:hidden;padding:1px;scrollbar-width:none;overscroll-behavior-x:contain;scroll-snap-type:x mandatory;scroll-padding-inline:1px;outline-offset:-2px}
+.sell-track::-webkit-scrollbar{display:none}
+.sell-track[hidden]{display:none}
+.sell-card{flex:0 0 100%;min-width:0;display:flex;scroll-snap-align:start}
+.sell-tile{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(150px,.85fr) minmax(150px,.85fr);align-items:center;gap:24px;width:100%;min-width:0;min-height:96px;padding:16px 20px;text-align:left;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);font-size:14px;line-height:1.5;transition:background 150ms,border-color 150ms}
+.sell-carousel.has-pages .sell-tile{padding-inline:52px}
+.sell-tile:hover{background:var(--neutral);border-color:var(--neutral-mark)}
+.sell-identity{display:flex;align-items:center;gap:14px;min-width:0}
+.sell-identity img{width:56px;height:56px;object-fit:contain;flex:none}
+.sell-copy{display:flex;flex-direction:column;gap:4px;min-width:0}
+.sell-identity strong{font-size:16px;font-weight:600;overflow-wrap:anywhere}
+.sell-net,.sell-extra{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0;padding-left:24px;border-left:1px solid var(--line)}
+.sell-net>span,.sell-extra>span,.sell-time{font-size:12px;color:var(--muted)}
+.sell-net b{font:500 28px/1.25 var(--font-data);font-variant-numeric:tabular-nums;color:var(--ink);white-space:nowrap}
+.sell-extra b{font:500 22px/1.25 var(--font-data);font-variant-numeric:tabular-nums;color:var(--short-ink);white-space:nowrap}
+.sell-time{line-height:1.5}
+.sell-empty{margin:0;padding:16px;border:1px solid var(--line);background:var(--panel);font-size:14px;color:var(--muted)}
+.watch-tag{font-size:12px;color:var(--muted);border-color:var(--neutral-border);background:transparent}
+.workspace>footer{height:auto;min-height:38px;flex-wrap:wrap;gap:4px 12px;padding:6px 0;font-size:12px}
+.workspace>footer .refresh-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.workspace>footer :is(button,a){font-size:12px}
+.notice.pending{flex-wrap:wrap;font-size:12px}
+.notice.pending button{font-size:12px;min-height:36px}
+@media(max-width:700px){
+ .workspace-nav{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .workspace-nav button .nav-label{font-size:12px}
+ body[data-page=items] .context-toolbar{height:auto;min-height:44px;flex-wrap:wrap}
+ body[data-page=items] .standard-context{flex-wrap:wrap;gap:8px}
+ .sell-track{gap:10px}
+ .sell-toolbar{gap:8px}
+ .sell-toggle{width:40px;height:40px}
+ .sell-nav{padding-inline:4px}
+ .sell-nav button{width:36px}
+ .sell-carousel.has-pages .sell-tile{padding-inline:48px;column-gap:12px}
+ .workspace>footer .sync-status{display:none}
+}
+@media(max-width:960px){
+ .sell-tile{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;padding:14px}
+ .sell-identity{grid-column:1/-1;gap:12px}
+ .sell-identity img{width:40px;height:40px}
+ .sell-identity strong{font-size:14px}
+ .sell-net,.sell-extra{padding-left:0;border-left:0}
+ .sell-net b{font-size:24px}
+ .sell-extra b{font-size:20px}
+}
+@media(max-width:360px){
+ .sell-nav button{width:32px}
+ .sell-carousel.has-pages .sell-tile{padding-inline:40px;column-gap:10px}
+ .sell-net b{font-size:20px}
+ .sell-extra b{font-size:18px}
+}
+@media(hover:none){.sell-tile:hover{background:var(--panel);border-color:var(--line)}}
+@media(prefers-reduced-motion:reduce){.sell-tile,.sell-toggle,.sell-toggle svg,.sell-nav button{transition:none}.sell-track{scroll-behavior:auto}}
+
+.flip-sort-control{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.flip-sort-control[hidden]{display:none}
+.flip-sort-control select{min-height:36px;padding:6px 28px 6px 10px;font-size:12px;color:var(--ink);background:var(--panel);border:1px solid var(--line)}
+body[data-page=flips] .standard-context{gap:16px}
+@media(max-width:700px){
+ body[data-page=flips] .context-toolbar{flex-wrap:wrap}
+ body[data-page=flips] .standard-context{flex-wrap:wrap;justify-content:space-between;gap:8px 12px}
+}

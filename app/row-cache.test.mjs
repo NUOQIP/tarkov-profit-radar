@@ -12,3 +12,9 @@ test('row reuse respects changed player levels, market snapshots and quote expir
   now+=60001;assert.notEqual(cache(data,'catalog',player),first);
   assert.deepEqual(cache(data,'catalog',player),collectCatalog(data,player,now));
 });
+
+test('explicit time reassessment invalidates every valuation option for the batch',()=>{
+  let calls=0;const cache=createRowCache({catalog:()=>[++calls]});const snapshot={};
+  const before=cache(snapshot,'catalog',{});cache.invalidate(snapshot);
+  assert.notEqual(cache(snapshot,'catalog',{}),before);assert.equal(calls,2);
+});

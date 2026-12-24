@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve,sep} from 'node:path';
 import {DatabaseSync,backup} from 'node:sqlite';
@@ -130,6 +130,18 @@ test('SMTP configuration keeps secrets private, requires TLS and reports deliver
   await mail.save({enabled:true,provider:'qq',user:'sender@qq.com',from:'',password:''});await mail.verify();
   assert.equal(options.secure,true);assert.equal(options.requireTLS,true);assert.equal(options.debug,false);assert.equal(options.disableFileAccess,true);
   await mail.send({email:'player@outlook.com',code:'123456'});assert.equal(message.to,'player@outlook.com');assert.match(message.text,/123456/);
+});
+test('concurrent SMTP saves preserve order and blank-secret inheritance without leftover files',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'radar-mail-concurrent-'));assert(dir.startsWith(resolve(tmpdir())+sep));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'mail.json'),mail=createMailService(path),base={enabled:true,provider:'qq',user:'sender@qq.com',from:''};
+  await mail.save({...base,password:'initial-test-secret'});
+  const changes=Array.from({length:10},(_,n)=>({...base,enabled:n%2===0,password:n===4?'changed-test-secret':''}));
+  const results=await Promise.all(changes.map(value=>mail.save(value)));
+  const saved=JSON.parse(await readFile(path,'utf8'));
+  assert.equal(saved.enabled,false);assert.equal(saved.password,'changed-test-secret');
+  assert.deepEqual(await readdir(dir),['mail.json']);assert(!JSON.stringify(results).includes('test-secret'));
+  await assert.rejects(mail.save({...base,password:'',unknown:true}),{status:400});
+  await mail.save({...base,password:''});assert.equal((await mail.status()).enabled,true);
 });
 test('admin email settings require admin auth and CSRF and never return the SMTP secret',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'radar-mail-admin-'));assert(dir.startsWith(resolve(tmpdir())+sep));t.after(()=>rm(dir,{recursive:true,force:true}));

@@ -200,3 +200,72 @@ export function createInterfaceMotion(){
   }else revealReady();
   return {open,close,swap,capture,reflow,changePage,nav,favorite,play,syncMotion,reduced};
 }
+
+// One timer for the live recommendation strip; rendering may replace its DOM.
+export function createRecommendationCarousel({getTrack,canRotate,delay=5000}){
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)'),hover=matchMedia('(hover: hover)');
+  const events=new AbortController();let timer=null,settleTimer=null,pressed=false,pending=null;
+  const clear=()=>{clearTimeout(timer);timer=null;};
+  function schedule(){
+    clear();
+    if(!document.hidden&&!reduced.matches)timer=setTimeout(advance,delay);
+  }
+  function position(){
+    const track=getTrack();if(!track?.isConnected)return null;
+    const cards=[...track.querySelectorAll('.sell-card')],count=cards.length;
+    const step=count>1?cards[1].getBoundingClientRect().left-cards[0].getBoundingClientRect().left:0;
+    const index=step>0?Math.max(0,Math.min(count-1,Math.round(track.scrollLeft/step))):0;
+    if(pending?.track!==track)pending=null;
+    return {track,count,step,index};
+  }
+  function sync(){
+    const page=position();if(!page)return;
+    const {track,count,index}=page,section=track.closest('.sell-strip');
+    const controls=section?.querySelector('[data-sell-controls]'),counter=section?.querySelector('[data-sell-position]');
+    if(controls)controls.hidden=track.hidden||count<2;
+    if(counter)counter.textContent=`${count?(pending?.index??index)+1:0} / ${count}`;
+  }
+  function move(direction){
+    const page=position();if(!page||page.track.hidden||!canRotate()||page.count<2||page.step<=0)return;
+    const {track,count,step,index}=page,requested=(pending?.index??index)+Math.sign(direction),next=(requested+count)%count;
+    pending={track,index:next};clearTimeout(settleTimer);
+    track.scrollTo({left:Math.min(track.scrollWidth-track.clientWidth,next*step),behavior:reduced.matches||requested<0||requested>=count?'instant':'smooth'});
+    sync();schedule();
+  }
+  function advance(){
+    const track=getTrack(),section=track?.closest('.sell-strip');
+    const focus=document.activeElement,keyboardFocus=section?.contains(focus)&&focus.matches(':focus-visible');
+    if(track?.isConnected&&!track.hidden&&canRotate()&&!pressed&&
+      !keyboardFocus&&!(hover.matches&&section?.matches(':hover'))){
+      const bounds=track.getBoundingClientRect(),list=track.closest('.list')?.getBoundingClientRect();
+      const top=Math.max(0,list?.top||0),bottom=Math.min(innerHeight,list?.bottom??innerHeight);
+      if(bounds.width>0&&bounds.top>=top&&bounds.bottom<=bottom)move(1);
+    }
+    schedule();
+  }
+  const inStrip=event=>event.target?.closest?.('.sell-strip');
+  const options={capture:true,passive:true,signal:events.signal};
+  for(const type of ['pointerover','pointerout','focusin','focusout','wheel','keydown']){
+    document.addEventListener(type,event=>{
+      if(!inStrip(event))return;
+      if((type==='wheel'||type==='keydown')&&getTrack()?.contains(event.target))pending=null;
+      schedule();
+    },options);
+  }
+  document.addEventListener('pointerdown',event=>{
+    if(!inStrip(event))return;
+    pressed=true;if(getTrack()?.contains(event.target))pending=null;schedule();
+  },options);
+  for(const type of ['pointerup','pointercancel'])document.addEventListener(type,()=>{if(pressed){pressed=false;schedule();}},options);
+  document.addEventListener('scroll',event=>{
+    if(event.target!==getTrack())return;
+    sync();schedule();clearTimeout(settleTimer);
+    settleTimer=setTimeout(()=>{pending=null;sync();},180);
+  },options);
+  document.addEventListener('visibilitychange',()=>{pressed=false;schedule();},{signal:events.signal});
+  window.addEventListener('pagehide',clear,{signal:events.signal});
+  window.addEventListener('pageshow',schedule,{signal:events.signal});
+  reduced.addEventListener('change',schedule,{signal:events.signal});
+  schedule();
+  return {move,sync,destroy(){clear();clearTimeout(settleTimer);events.abort();}};
+}

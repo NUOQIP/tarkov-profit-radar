@@ -1,5 +1,5 @@
 [Unit]
-Description=Back up Tarkov Radar history and administrator classifications
+Description=Back up Tarkov Radar quotes, profit history and private databases
 
 [Service]
 Type=oneshot

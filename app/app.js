@@ -1,24 +1,34 @@
-import { MARKETS,CATEGORIES,applyEventMetadata,applyCategoryMetadata,collectLoot,collectCatalog,collectFlips,collectCrafts,summarizeHistory,mergeRecentQuotes,analyzeHistorySummary,normalizeProfile,resolveTradingProfile,tradingTraders,productionStations,traderMaxLevel,stationMaxLevel,profileTaskIds,hasFullProgress,isEventItem,matchesRunScope,SCAVENGING_CATEGORIES,DEFAULT_SCAVENGING_CATEGORIES,SCAVENGING_SELECTION_VERSION,migrateScavengingCategories,profitStability,isPriceOpportunity,lowOfferCount } from '/engine.js';
-import {mediaUrl,preserveImages,updateCardList,reconcileChildren} from '/media.mjs';
+import { MARKETS,CATEGORIES,applyEventMetadata,applyCategoryMetadata,collectLoot,collectCatalog,collectFlips,collectCrafts,collectAcquisitionRoutes,collectSellRecommendations,analyzeHistorySummary,normalizeProfile,resolveTradingProfile,tradingTraders,productionStations,traderMaxLevel,stationMaxLevel,profileTaskIds,hasFullProgress,isEventItem,matchesRunScope,SCAVENGING_CATEGORIES,DEFAULT_SCAVENGING_CATEGORIES,SCAVENGING_SELECTION_VERSION,migrateScavengingCategories,profitStability,isPriceOpportunity,lowOfferCount } from '/engine.js';
+import {mediaUrl,installImageRecovery,preserveImages,updateCardList,reconcileChildren} from '/media.mjs';
 import {commentThreadMarkup,mountComments} from '/comments-ui.js';
 import {createAccountUI} from '/accounts-ui.js';
-import { createUpdateWindow } from '/update-window.js';
 import { quicklookLayout,opportunityTone } from '/quicklook.js';
-import { PAGES,moduleForPage,resolvePage,migrateWorkspaceViews,supportsSurgeFilter,QUICKLOOK_PRESETS,activeRunTypes,toggleRunPreset } from '/navigation.mjs';
+import { PAGES,VISIBLE_PAGES,RUN_VIEW_REVISION,normalizeRunDisplay,normalizeFlipSource,normalizeFlipSort,normalizeHideLowOffers,moduleForPage,resolvePage,migrateWorkspaceViews,supportsSurgeFilter,QUICKLOOK_PRESETS,activeRunTypes,toggleRunPreset } from '/navigation.mjs';
 import { lootPriority,compareLootPriority,runValuationOptions,RUN_MIN_VALUE } from '/loot-priority.mjs';
-import {createDashboardClient} from '/dashboard-client.mjs';
+import {createDashboardClient,createHistoryCache,createModelRecovery,createLedgerRecovery} from '/dashboard-client.mjs';
 import {createRowCache} from '/row-cache.mjs';
+import {createItemSearch} from './item-search.mjs';
 import {MODEL_VERSION} from '/engine.js';
-import {createInterfaceMotion} from './ui-motion.mjs';
+import {createInterfaceMotion,createRecommendationCarousel} from './ui-motion.mjs';
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const motion=createInterfaceMotion();
 const KEY='loot-radar-v2',params=new URLSearchParams(location.search);
-const UI_REVISION=7;
+const UI_REVISION=10;
+// Presentation rollback leaves signal and recommendation selection unchanged.
+const SELL_RECOMMENDATIONS_ENABLED=true;
+const MARKET_POLL_MS=30000;
+const SIGNAL_RECHECK_MS=30000;
+const MARKET_STATUS_TIMEOUT_MS=10000;
+const DASHBOARD_TIMEOUT_MS=45000;
+// refreshMarket can join an existing collection for 2 minutes, plus delivery time.
+const COLLECT_TIMEOUT_MS=150000;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=v=>Number.isFinite(v)?(Math.sign(v)*Math.round(Math.abs(v))).toLocaleString('zh-CN'):'—';
+const rub=v=>Number.isFinite(v)?'₽'+fmt(v):'—';
 const sign=v=>Number.isFinite(v)?(v>=0?'+':'−')+fmt(Math.abs(v)):'—';
 const percent=v=>Number.isFinite(v)?sign(v*100)+'%':'—';
-const clock=v=>new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+const clock=v=>new Date(v).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+const quoteTime=v=>Number.isFinite(Date.parse(v))?`<time datetime="${esc(v)}" title="${esc(clock(v))}">${esc(clock(v))}</time>`:'时间未知';
 const ago=v=>{const n=(Date.now()-Date.parse(v))/60000;return !Number.isFinite(n)?'时间未知':n<60?Math.max(0,Math.floor(n))+'分钟前':n<1440?Math.floor(n/60)+'小时前':Math.floor(n/1440)+'天前';};
 const duration=seconds=>seconds>=3600?`${Math.floor(seconds/3600)}时${Math.ceil(seconds%3600/60)||''}${seconds%3600?'分':''}`:Math.ceil(seconds/60)+'分';
 const paths={
@@ -52,6 +62,9 @@ function icons(root=document){root.querySelectorAll('[data-icon]').forEach(e=>e.
 const image=(url,name='',className='',fallback='')=>mediaUrl(url)?`<img src="${esc(mediaUrl(url))}" data-image-key="${esc(mediaUrl(url))}" alt="${esc(name)}" class="${className}"${mediaUrl(fallback)&&fallback!==url?` data-fallback="${esc(mediaUrl(fallback))}"`:''} loading="lazy" decoding="async">`:'';
 let saved={};try{saved=JSON.parse(localStorage.getItem(KEY)||localStorage.getItem('eft-radar-live-v1')||'{}');}catch{}
 if(!saved||typeof saved!=='object'||Array.isArray(saved))saved={};
+let savedNavigation={};try{savedNavigation=JSON.parse(localStorage.getItem(KEY+'-navigation')||'{}');}catch{}
+if(!savedNavigation||typeof savedNavigation!=='object'||Array.isArray(savedNavigation))savedNavigation={};
+const initialMarket=[params.get('market'),savedNavigation.market,saved.market].find(m=>Object.hasOwn(MARKETS,m))||'pve';
 const safeIds=value=>Array.isArray(value)?value.filter(x=>/^[0-9a-f]{24}$/.test(x)):[];
 function safeView(v={}){
   if(!v||typeof v!=='object')v={};
@@ -61,15 +74,15 @@ function safeView(v={}){
     search:typeof v.search==='string'?v.search.slice(0,200):'',
     includeEvents:v.includeEvents===true,
     ignoreFleaLevel:v.ignoreFleaLevel!==false,
-    quicklookView:v.quicklookView==='list'?'list':'cloud',station:typeof v.station==='string'?v.station:'all',
+    ...normalizeRunDisplay(v),flipSource:normalizeFlipSource(v.flipSource),flipSort:normalizeFlipSort(v.flipSort),hideLowOffers:normalizeHideLowOffers(v.hideLowOffers),station:typeof v.station==='string'?v.station:'all',
     quicklookPreset:Object.hasOwn(QUICKLOOK_PRESETS,v.quicklookPreset)?v.quicklookPreset:null,
     quicklookTypes,quicklookTypesRevision:SCAVENGING_SELECTION_VERSION,
     criteria:{minSlot:n(c.minSlot),minProfit:n(c.minProfit),budget:n(c.budget),maxHours:n(c.maxHours),onlyExecutable:c.onlyExecutable===true}};
 }
 const state={
- market:Object.hasOwn(MARKETS,params.get('market'))?params.get('market'):Object.hasOwn(MARKETS,saved.market)?saved.market:'pve',
+ market:initialMarket,
  uiRevision:UI_REVISION,
- page:resolvePage(params.get('view'),saved,params.get('market')||saved.market||'pve'),
+ page:resolvePage(params.get('view'),{...saved,page:PAGES.includes(savedNavigation.page)?savedNavigation.page:saved.page},initialMarket),
  profiles:Object.fromEntries(Object.keys(MARKETS).map(k=>[k,normalizeProfile(saved.profiles?.[k])])),
  views:Object.fromEntries(Object.keys(MARKETS).map(k=>[k,safeView(saved.views?.[k])])),favorites:{},
  workspaceViews:Object.fromEntries(Object.keys(MARKETS).map(m=>[m,Object.fromEntries(Object.entries(migrateWorkspaceViews(saved,m)).map(([k,v])=>[k,safeView(v)]))])),
@@ -87,9 +100,11 @@ function criteria(){return view().criteria||{};}
 let profileComplete=false,animateNext=true;
 function options(){return {...state.profiles[state.market],stack:'single',historyFullProgress:profileComplete,onlyExecutable:criteria().onlyExecutable===true,includeEvents:view().includeEvents===true,allowDelayedTrades:true};}
 let account=null;
-const dashboardClient=createDashboardClient({modelVersion:MODEL_VERSION});
-const cachedRows=createRowCache({loot:collectLoot,catalog:collectCatalog,flips:collectFlips,crafts:collectCrafts});
+const recoverModel=createModelRecovery({modelVersion:MODEL_VERSION});
+const dashboardClient=createDashboardClient({modelVersion:MODEL_VERSION,onModelMismatch:recoverModel});
+const cachedRows=createRowCache({loot:collectLoot,catalog:collectCatalog,flips:collectFlips,crafts:collectCrafts},{ttl:SIGNAL_RECHECK_MS});
 function saveGuest(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch{toast('设备存储不可用，这次设置仅保留到页面关闭。');}}
+function saveNavigation(){try{localStorage.setItem(KEY+'-navigation',JSON.stringify({market:state.market,page:state.page}));}catch{}}
 function persist(){if(account)account.persist();else saveGuest();}
 function accountSettings(){
   const clean=v=>({...safeView(v),search:'',quicklookPreset:null});
@@ -105,17 +120,22 @@ function applyAccountSettings(p){
   state.theme='dark';state.density='standard';
   syncControls();rebuild();render(true);
   if(data&&$('#settings').open)renderProfileInputs(state.profiles[state.market]);
-  if(detailRow){const row=detailRow;openDetail(row.id);}
+  refreshOpenDetail();
 }
 function guestSettings(){try{return JSON.parse(localStorage.getItem(KEY)||'{}');}catch{return {};}}
-let data=null,rows={loot:[],flips:[],crafts:[]},visible={loot:[],flips:[],crafts:[]},limit={loot:40,flips:30,crafts:30},sequence=0,busy=false,lastInteraction=0;
-let historyBook={},ledger=[],signalCache=new Map(),itemSignalCache=new Map(),pendingSnapshot=null,pendingSignals=null,pendingLedger=null,detailRow=null,chartDays=7,toastTimer,applyTimer;
-const updateWindow=createUpdateWindow(),updateDelay=15000;
-let refreshAbort=null;
+let data=null,rows={loot:[],flips:[],crafts:[]},visible={loot:[],flips:[],crafts:[]},limit={loot:40,flips:30,crafts:30},sequence=0,busy=false;
+const ledgerRecovery=createLedgerRecovery({isBusy:()=>busy||pollBusy||document.hidden,refresh:()=>refresh()});
+let ledgerAbort,activeLedgerKey=null;
+let historyBook={},ledger=null,signalCache=new Map(),itemSignalCache=new Map(),pendingDashboard=null,detailRow=null,chartDays=7,toastTimer;
+let refreshAbort=null,pollAbort=null,pollTimer,pollBusy=false,pollFailures=0,receivedRevision=null;
+let sellRecommendations=[],detailMode='sell',detailScroll={sell:0,buy:0};
+let sellExpanded=true,sellViewPosition=null,sellReturnId=null,sellCarousel;
+const displayedOrders=new Map();
 let signalsLoading=false,signalsInfo={checked:0,total:0},detailSequence=0;
 let catalogRows=[],catalogById=new Map(),detailTrail=[],routeIndex=new Map();
 const screenScroll=Object.fromEntries(PAGES.map(p=>[p,{list:0,cloud:0}]));
-const histories=new Map(),historyRequests=new Map();
+const historyCache=createHistoryCache({load:(key,signal)=>{const split=key.indexOf(':');return api('history?id='+encodeURIComponent(key.slice(split+1)),key.slice(0,split),signal);}});
+let lastReassessedAt=0,activeHistoryKey=null;
 let quicklookPlan=null,quicklookKey='',quicklookPrices=new Map(),quicklookMarkup=new Map(),quicklookResizeFrame;
 const inQuicklook=()=>state.page==='run';
 const inCloud=()=>inQuicklook()&&view().quicklookView!=='list';
@@ -131,7 +151,8 @@ function syncControls(){
   document.body.dataset.density='standard';
   const v=view();if(!CATEGORIES[v.category]&&v.category!=='all')v.category='all';
   if(!['all','short','favorites'].includes(v.filter))v.filter='all';
-  $('#search').value=state.search;$('#include-events').checked=v.includeEvents===true;
+  if(document.activeElement!==$('#search'))$('#search').value=state.search;
+  $('#include-events').checked=v.includeEvents===true;
   $$('button[data-page]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.page===state.page)));
   syncWorkspace();
   $$('[data-market]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.market===state.market)));
@@ -140,18 +161,26 @@ function syncControls(){
 }
 function rebuild(){
   if(!data)return;
+  lastReassessedAt=Date.now();
   const previousProfile=JSON.stringify(state.profiles[state.market]);
   state.profiles[state.market]=resolveTradingProfile(state.profiles[state.market],data);
   if(previousProfile!==JSON.stringify(state.profiles[state.market]))persist();
   profileComplete=hasFullProgress(state.profiles[state.market],data);
-  signalCache.clear();itemSignalCache.clear();rows={loot:cachedRows(data,'loot',lootOptions()),flips:cachedRows(data,'flips',{...options(),includeLosses:true,includeUnavailable:true}),crafts:cachedRows(data,'crafts',{...options(),includeLosses:true})};
+  signalCache.clear();itemSignalCache.clear();rows={loot:cachedRows(data,'loot',lootOptions()),flips:cachedRows(data,'flips',{...options(),onlyExecutable:false,includeLosses:true}),crafts:cachedRows(data,'crafts',{...options(),includeLosses:true})};
   catalogRows=cachedRows(data,'catalog',lootOptions());catalogById=new Map(catalogRows.map(r=>[r.id,r]));routeIndex=new Map();
   for(const r of [...rows.flips,...rows.crafts])for(const id of new Set([r.item.id,...(r.recipe||[]).map(m=>m.item.id)])){
     if(!routeIndex.has(id))routeIndex.set(id,[]);routeIndex.get(id).push(r);
   }
+  refreshSignals();
+}
+function refreshSignals(){
+  signalCache.clear();itemSignalCache.clear();
+  sellRecommendations=SELL_RECOMMENDATIONS_ENABLED&&data?collectSellRecommendations(data,{...signalsInfo,entries:historyBook},options()):[];
 }
 function switchPage(page){
-  if(!PAGES.includes(page)||state.page===page)return;
+  page=VISIBLE_PAGES.includes(page)?page:'items';
+  if(state.page===page)return;
+  if(state.page==='items')sellViewPosition=sellPosition();
   screenScroll[state.page]={list:$('#'+moduleForPage(state.page)).scrollTop,cloud:$('#loot .quicklook-board')?.scrollTop||0};
   const direction=PAGES.indexOf(page)>PAGES.indexOf(state.page)?1:-1;
   motion.changePage(()=>{
@@ -159,7 +188,7 @@ function switchPage(page){
     $('#'+moduleForPage(page)).scrollTop=screenScroll[page].list;
     if(inCloud()&&$('#loot .quicklook-board'))$('#loot .quicklook-board').scrollTop=screenScroll[page].cloud;
   },direction);
-  history.replaceState(null,'',`?market=${state.market}&view=${page}`);persist();
+  history.replaceState(null,'',`?market=${state.market}&view=${page}`);saveNavigation();persist();
 }
 function syncWorkspace(){
   const page=state.page,mod=moduleForPage(page);
@@ -168,6 +197,7 @@ function syncWorkspace(){
   $('#page-number').textContent=titles[page][0];$('#page-title').textContent=titles[page][1];
   $$('[data-page-count]').forEach(el=>el.hidden=el.dataset.pageCount!==mod);
   $('#surge-filter').hidden=!supportsSurgeFilter(page);
+  $('#flip-sort-control').hidden=page!=='flips';$('#flip-sort').value=view().flipSort;
   $$('[data-module]').forEach(el=>el.hidden=el.dataset.module!==mod);
   syncQuicklook();
 }
@@ -189,47 +219,45 @@ function renderQuicklookTypeChoices(selected){
   $('#quicklook-type-options').innerHTML=Object.entries(SCAVENGING_CATEGORIES).map(([key,label])=>`<label class="type-choice"><input type="checkbox" data-quicklook-type="${key}" ${selected.includes(key)?'checked':''}><span>${esc(label)}</span></label>`).join('');
 }
 function resetCurrentFilters(){
-  const v=view();Object.assign(v,safeView({includeEvents:v.includeEvents,quicklookView:v.quicklookView}));
+  const v=view();Object.assign(v,safeView({includeEvents:v.includeEvents,quicklookView:v.quicklookView,quicklookViewRevision:v.quicklookViewRevision}));
   state.search='';
   syncControls();rebuild();render();persist();
 }
 
-function historyFor(item){if(item.valuationId)item=data.items[item.valuationId];return histories.get(`${state.market}:${item.id}`)||historyBook[item.id];}
+function historyFor(item){if(item.valuationId)item=data.items[item.valuationId];return historyCache.peek(`${state.market}:${item.id}`)||historyBook[item.id];}
 function signal(row){
   const key=row.id;if(signalCache.has(key))return signalCache.get(key);
-  const h=historyFor(row.item),itemKey=row.item.id+(row.kind==='loot'&&inQuicklook()?':run':':player');
+  const itemKey=row.item.id+(row.kind==='loot'&&inQuicklook()?':run':':player');
   const valuationOptions=row.kind==='loot'?lootOptions():options();
   let s=itemSignalCache.get(itemKey);
   if(!s){
-    const stored=historyBook[row.item.valuationId||row.item.id];let summary=stored?.summary||h?.summary;
-    if(h?.points){
-      const loaded={...summarizeHistory(h.points,row.item),at:h.at};
-      const recent=mergeRecentQuotes([...(summary?.recent||[]),...loaded.recent],row.item);
-      summary={...(summary&&stored?.at>=h.at?summary:loaded),recent};
-    }
+    // Signals always use the displayed dashboard batch. On-demand charts are separate.
+    const summary=historyBook[row.item.valuationId||row.item.id]?.summary;
     s=summary?analyzeHistorySummary(summary,row.item,data,valuationOptions):{short:false,watch:false,long:false,points:[]};itemSignalCache.set(itemKey,s);
   }
-  const stable=row.kind==='loot'?{long:s.long,reason:s.longReason,days:s.longDays}:profitStability(ledger,row,data,options());
-  const short=isPriceOpportunity(row,s);
-  const result={...s,short,watch:false,long:stable.long&&(row.kind==='loot'||row.profit>0),longReason:stable.reason,longDays:stable.days};signalCache.set(key,result);return result;
+  const stable=row.kind==='loot'?{long:s.long,reason:s.longReason,days:s.longDays}:(ledger===null?{long:false}:profitStability(ledger,row,data,options()));
+  const short=s.short===true&&isPriceOpportunity(row,s),watch=!short&&s.watch===true;
+  const result={...s,short,watch,state:short?'confirmed':watch?'watch':'normal',long:stable.long&&(row.kind==='loot'||row.profit>0),longReason:stable.reason,longDays:stable.days};signalCache.set(key,result);return result;
 }
-const aliases={ledx:'ledx',gpu:'显卡',bitcoin:'比特币',sugar:'白糖',water:'水',filter:'滤芯',led:'ledx',xianka:'显卡',baitang:'白糖',lvxin:'滤芯',shuixing:'水',yaoshi:'钥匙',yiliaobao:'医疗包',zhentou:'注射器'};
+const itemSearch=createItemSearch();
 function matches(row){
   const v=view(),c=criteria(),i=row.item,quick=row.kind==='loot'&&inQuicklook();
   const term=state.search.trim().toLowerCase(),lookup=quick&&Boolean(term);
-  if(quick&&isEventItem(i)&&!v.includeEvents)return false;
+  if((quick||state.page==='items')&&isEventItem(i)&&!v.includeEvents)return false;
   if(quick&&!matchesRunScope(row,{search:term,quicklookTypes:activeRunTypes(v),minValue:RUN_MIN_VALUE}))return false;
   if(row.kind==='craft'&&v.station!=='all'&&row.station?.id!==v.station)return false;
+  if(row.kind==='flip'&&((v.flipSource==='direct'&&row.isBarter)||(v.flipSource==='barter'&&!row.isBarter)))return false;
+  if(row.kind==='flip'&&v.hideLowOffers&&lowOfferCount(i))return false;
+  if(row.kind==='flip'&&c.onlyExecutable&&row.execution?.executable!==true)return false;
   if(!quick&&v.category!=='all'&&v.category!==i.category)return false;
   if(!quick&&v.filter==='favorites'&&!state.favorites[state.market].includes(i.id))return false;
   if(v.filter==='short'&&!signal(row).short)return false;
   if(row.kind==='loot'&&!quick&&(c.minSlot||0)>row.slotValue)return false;
-  if(row.kind!=='loot'&&((c.minProfit>0&&(!Number.isFinite(row.profit)||c.minProfit>row.profit))||(c.budget>0&&(!Number.isFinite(row.purchase)||row.purchase>c.budget))))return false;
+  const profit=row.kind==='flip'?row.unitProfit:row.profit,purchase=row.kind==='flip'?row.unitPurchase:row.purchase;
+  if(row.kind!=='loot'&&((c.minProfit>0&&(!Number.isFinite(profit)||c.minProfit>profit))||(c.budget>0&&(!Number.isFinite(purchase)||purchase>c.budget))))return false;
   if(row.kind==='craft'&&c.maxHours>0&&row.hours>c.maxHours)return false;
   if(!term)return true;
-  const text=[i.id,i.name,i.shortName,i.english,i.slug,row.trader?.name,row.trader?.slug,row.station?.name,...(row.recipe||[]).map(m=>`${m.item.name} ${m.item.english}`)].join(' ').toLowerCase();
-  const words=new Set(text.split(/[^a-z0-9]+/));
-  return term.split(/\s+/).every(t=>aliases[t]?text.includes(aliases[t])||words.has(t):text.includes(t));
+  return itemSearch.matches(row,term);
 }
 function tags(r,s){
   const risk=data.flea.enabled&&!r.item.types.includes('noFlea')&&lowOfferCount(r.item);
@@ -240,6 +268,7 @@ function tags(r,s){
     (risk?`<span class="tag quote-risk" title="当前仅 ${r.item.offers} 条报价">报价数过低 <b>${r.item.offers}</b></span>`:'')+
     (traderWins?`<span class="tag trader-tag"${Number.isFinite(r.fleaReferenceNet)?` title="较跳蚤 ${sign(r.traderNet-r.fleaReferenceNet)}"`:''}>卖 ${esc(vendor)}</span>`:'')+
     (s.short?`<span class="tag short-tag">${icon('trend')}${s.riseWindow==='24h'?'24h':'7日'} ${percent(s.riseChange)}</span>`:'')+
+    (s.watch?'<span class="tag watch-tag">观察中</span>':'')+
     (r.item.eventOnly||r.eventOnly?'<span class="tag event-tag">活动限定</span>':'');
 }
 function metric(label,value){return `<div><label>${label}</label><b>${value}</b></div>`;}
@@ -249,8 +278,8 @@ function quicklookTile(r,cell,index){
   const unit=Number.isFinite(r.slotValue)?r.slotValue>=10000?'万':'₽':'';
   const packCount=i.types.includes('ammoBox')?(i.containsItems||[]).reduce((sum,p)=>sum+p.count,0):0;
   const name=(cell.group==='lookup'?i.name:i.shortName||i.name)+(packCount?' ×'+packCount:'');
-  return `<button class="quicklook-tile ${tone} tier-${cell.tier}${cell.w>=cell.h*1.35?' cloud-wide':''}${old!==undefined&&old!==r.slotValue?' quote-changed':''}" data-open="${esc(r.id)}" data-cloud-id="${esc(r.id)}" data-cloud-group="${cell.group}" style="grid-column:${cell.x+1}/span ${cell.w};grid-row:${cell.y+1}/span ${cell.h};--order:${Math.min(index,12)}" aria-label="${esc(i.name)}，单格净值 ${fmt(r.slotValue)} 卢布，查看明细" title="${esc(i.name)} · 净利/格 ₽${fmt(r.slotValue)}">
-    <span class="cloud-art">${image(i.art,'','cloud-image')}</span>
+  return `<button class="quicklook-tile ${tone} tier-${cell.tier}${cell.w>=cell.h*1.35?' cloud-wide':''}${old!==undefined&&old!==r.slotValue?' quote-changed':''}" data-open="${esc(r.id)}" data-cloud-id="${esc(r.id)}" data-cloud-group="${cell.group}" style="grid-column:${cell.x+1}/span ${cell.w};grid-row:${cell.y+1}/span ${cell.h};--order:${Math.min(index,12)}" aria-label="${esc(i.name)}，单格利润 ${fmt(r.slotValue)} 卢布，查看明细" title="${esc(i.name)} · 利润/格 ₽${fmt(r.slotValue)}">
+    <span class="cloud-art">${image(i.art||i.image,'','cloud-image',i.image)}</span>
     <span class="cloud-caption"><span class="cloud-name">${esc(name)}</span><span class="cloud-value"><strong>${amount}</strong><span>${unit}</span></span></span>
   </button>`;
 }
@@ -289,15 +318,17 @@ function renderQuicklook(){
 function card(r,index){
   const i=r.item,s=signal(r),loot=r.kind==='loot',craft=r.kind==='craft',fav=state.favorites[state.market].includes(i.id);
   const perItem=loot&&!inQuicklook(),vendor=data.traders[r.vendor?.trader]?.name;
-  const label=loot?(perItem?'净利/个':'净利/格'):craft?'净利/批':'净利/次';
-  const value=loot?fmt(perItem?r.net:r.slotValue):Number.isFinite(r.profit)?sign(r.profit):'待估值';
+  const profit=r.kind==='flip'?r.unitProfit:r.profit;
+  const label=loot?(perItem?'利润/件':'利润/格'):craft?'利润/批':'利润/件';
+  const value=loot?fmt(perItem?r.net:r.slotValue):sign(profit);
+  const ratio=r.kind==='flip'&&Number.isFinite(r.roi)?`（${fmt(r.roi*100)}%）`:'';
   const actor=craft?r.station:r.trader;
-  const timing=craft?`<span class="craft-timing"><span>${duration(r.seconds)} · ×${r.count}</span><span>时薪 ${sign(r.hourly)}</span></span>`:`<span>限购 ${r.limit??'未知'}</span>`;
+  const timing=craft?`<span class="craft-timing"><span>${duration(r.seconds)} · ×${r.count}</span><span>时薪 ${sign(r.hourly)}</span></span>`:`<span>${r.count>1?'产出 ×'+fmt(r.count):''}${Number.isFinite(r.limit)?`${r.count>1?' · ':''}限购 ${fmt(r.limit)}`:''}</span>`;
   const route=loot?'':`<div class="route">${image(actor?.image)}<span>${esc(actor?.name||'未知')} ${craft?'Lv.'+r.level:loyaltyBadge(r.level,actor)} · ${craft?'制作':r.isBarter?'兑换':'直购'}${r.execution?.missing.some(x=>/Lv\.|LL|任务|等级|版本/.test(x))?' <b class="condition-tag">未解锁</b>':''}</span>${timing}</div>`;
   const ingredients=r.recipe?`<div class="ingredients">${r.recipe.slice(0,6).map(m=>`<span class="ingredient" title="${esc(m.item.name)} · ${m.tool?'可复用工具':esc(m.source)}">${image(m.item.image)}<span>${esc(m.item.shortName)} <i>×${m.count}</i>${m.tool?' ⌁':''}</span></span>`).join('')}${r.recipe.length>6?`<span class="ingredient">+${r.recipe.length-6} 项</span>`:''}</div>`:'';
   const traderBest=r.channel!=='跳蚤'&&Number.isFinite(r.traderNet),difference=Number.isFinite(r.fleaReferenceNet)&&Number.isFinite(r.traderNet)?(traderBest?r.traderNet-r.fleaReferenceNet:r.fleaReferenceNet-r.traderNet):null;
   const metrics=loot&&state.page==='run'?metric('跳蚤最低价',fmt(i.price))+metric(traderBest?'较 跳蚤':vendor?`较 ${esc(vendor)}`:'商人对比',difference===null?'—':sign(difference)):'';
-  const extra=loot&&state.page==='run'?`<span>${i.width} × ${i.height} 格</span>${perItem?'':`<span>净利/个 ₽${fmt(r.net)}</span>`}`:
+  const extra=loot&&state.page==='run'?`<span>${i.width} × ${i.height} 格</span>${perItem?'':`<span>利润/件 ₽${fmt(r.net)}</span>`}`:
     '';
   if(craft&&state.page==='crafts'){
     return `<article style="--order:${Math.min(index,7)}" class="card kind-craft craft-order ${index===0?'craft-feature':index<3?'craft-horizontal':''} ${opportunityTone(r,s)}" data-row="${esc(r.id)}" data-open="${esc(r.id)}">
@@ -314,43 +345,90 @@ function card(r,index){
   }
   return `<article style="--order:${Math.min(index,7)}" class="card kind-${esc(r.kind)}${perItem?' overview-card':''} ${opportunityTone(r,s)}" data-row="${esc(r.id)}" data-open="${esc(r.id)}">
   <div class="card-main" role="button" tabindex="0" data-open="${esc(r.id)}" aria-label="查看${esc(i.name)}明细">
-    <div class="item-top"><div class="item-picture">${image(i.art||i.image,i.name,'',i.image)}${loot?`<span class="rank">${index+1}</span>`:''}</div><div class="item-info"><div class="item-name" title="${esc(i.name)}">${esc(i.shortName||i.name)}</div><div class="item-category">${i.isPreset&&i.category!=='weapon'?'<span class="tag">装备预设</span>':''}${tags(r,s)||(i.isPreset?'':esc(CATEGORIES[i.category]))}</div></div><div class="money" style="--profit-length:${value.length}"><strong class="${loot?'':r.profit<0?'negative':'positive'}">${value}</strong><span class="unit">${label}</span></div></div>
+    <div class="item-top"><div class="item-picture">${image(i.art||i.image,i.name,'',i.image)}${loot?`<span class="rank">${index+1}</span>`:''}</div><div class="item-info"><div class="item-name" title="${esc(i.name)}">${esc(i.shortName||i.name)}</div><div class="item-category">${i.isPreset&&i.category!=='weapon'?'<span class="tag">装备预设</span>':''}${tags(r,s)||(i.isPreset?'':esc(CATEGORIES[i.category]))}</div></div><div class="money" style="--profit-length:${value.length+ratio.length}"><strong class="${loot?'':profit<0?'negative':'positive'}">${value}${ratio?`<span class="profit-roi">${ratio}</span>`:''}</strong><span class="unit">${label}</span></div></div>
     ${route}${ingredients}${metrics?`<div class="metrics metrics-loot">${metrics}</div>`:''}${extra?`<div class="card-extra">${extra}</div>`:''}</div>
     <div class="card-tail"><span class="tail-spacer"></span><button class="favorite ${fav?'active':''}" data-favorite="${i.id}" aria-label="${fav?'取消收藏':'收藏'}${esc(i.name)}" aria-pressed="${fav}">${icon('star')}</button></div></article>`;
 }
+function retainOrder(next,ids,key=row=>row.id){
+  const byId=new Map(next.map(row=>[key(row),row])),kept=[];
+  for(const id of ids||[])if(byId.has(id)){kept.push(byId.get(id));byId.delete(id);}
+  return [...kept,...next.filter(row=>byId.has(key(row)))];
+}
+function recommendationMarkup(preserve){
+  if(state.page!=='items'||!SELL_RECOMMENDATIONS_ENABLED)return '';
+  const oldIds=preserve?$$('#sell-track [data-sell-id]').map(el=>el.dataset.sellId):[];
+  const recommendations=retainOrder(sellRecommendations.slice(0,10),oldIds,row=>row.itemId);
+  const cards=recommendations.map(r=>`<div class="sell-card" role="listitem" data-row="${esc(r.itemId)}"><button type="button" class="sell-tile" data-sell-id="${esc(r.itemId)}" data-open="${esc(r.itemId)}" data-detail-mode="sell" aria-label="${esc(r.item.name)}，利润 ${fmt(r.net)} 卢布，查看出货"><span class="sell-identity">${image(r.item.image,'')}<span class="sell-copy"><strong>${esc(r.item.name)}</strong>${Number.isFinite(Date.parse(r.quoteAt))?`<span class="sell-time">${quoteTime(r.quoteAt)}</span>`:''}</span></span><span class="sell-net"><span>利润</span><b>₽${fmt(r.net)}</b></span><span class="sell-extra"><span>较常态增收</span><b>₽${sign(r.extraNet)}</b></span></button></div>`).join('')||'<p class="sell-empty">暂无出货推荐</p>';
+  return `<section id="sell-recommendations" class="sell-strip" data-row="sell-recommendations" aria-labelledby="sell-title"><div class="sell-toolbar"><h2 id="sell-title" class="sell-heading">出货推荐</h2><button id="sell-toggle" class="sell-toggle" type="button" aria-label="${sellExpanded?'收起':'展开'}出货推荐" aria-expanded="${sellExpanded}" aria-controls="sell-track">${icon('chevron')}</button></div><div class="sell-carousel${recommendations.length>1?' has-pages':''}"><div class="sell-nav" data-sell-controls role="group" aria-label="出货推荐翻页"${sellExpanded&&recommendations.length>1?'':' hidden'}><button type="button" data-sell-page="-1" aria-label="上一条推荐" aria-controls="sell-track">${icon('chevron')}</button><span class="sr-only" data-sell-position aria-live="off">1 / ${recommendations.length}</span><button type="button" data-sell-page="1" aria-label="下一条推荐" aria-controls="sell-track">${icon('chevron')}</button></div><div id="sell-track" class="sell-track" role="list" tabindex="0" aria-label="出货推荐，自动翻页，可手动滚动"${sellExpanded?'':' hidden'}>${cards}</div></div></section>`;
+}
+function sellPosition(){
+  const track=$('#sell-track');if(!track||state.page!=='items'||!sellExpanded||track.hidden)return sellViewPosition;
+  const edge=track.getBoundingClientRect().left,first=[...track.querySelectorAll('[data-sell-id]')].find(el=>el.getBoundingClientRect().right>edge);
+  return {left:track.scrollLeft,id:first?.dataset.sellId,offset:first?first.getBoundingClientRect().left-edge:0,focus:track.contains(document.activeElement)?document.activeElement.dataset.sellId||'track':null};
+}
+function restoreSellPosition(position){
+  const track=$('#sell-track');if(!track||track.hidden)return;
+  if(position){
+    track.scrollLeft=position.left;
+    const target=[...track.querySelectorAll('[data-sell-id]')].find(el=>el.dataset.sellId===position.id);
+    if(target)track.scrollLeft+=target.getBoundingClientRect().left-track.getBoundingClientRect().left-position.offset;
+    if(position.focus&&!$('dialog[open]')){const focus=[...track.querySelectorAll('[data-sell-id]')].find(el=>el.dataset.sellId===position.focus);(focus||track).focus({preventScroll:true});}
+  }
+}
+function toggleSellRecommendations(){
+  if(!data||state.page!=='items')return;
+  const list=$('#loot'),top=list.scrollTop;
+  sellViewPosition=sellPosition();sellExpanded=!sellExpanded;
+  render(true);list.scrollTop=top;$('#sell-toggle')?.focus({preventScroll:true});
+}
+function resetSellRecommendations(){sellViewPosition=null;sellReturnId=null;}
 function anchors(){return Object.fromEntries([moduleForPage(state.page)].map(k=>{const el=$('#'+k),top=el.getBoundingClientRect().top;const first=[...el.querySelectorAll('.card')].find(c=>c.getBoundingClientRect().bottom>top);return [k,{top:el.scrollTop,id:first?.dataset.row,offset:first?first.getBoundingClientRect().top-top:0}];}));}
 function render(preserve=false){
   const before=animateNext?motion.capture($('#'+moduleForPage(state.page))):null;
-  if(!data)return;syncQuicklook();const savedAnchors=preserve?anchors():null,counts={};for(const r of (rows[moduleForPage(state.page)]||rows.loot))counts[r.item.category]=(counts[r.item.category]||0)+1;
+  if(!data)return;syncQuicklook();const savedAnchors=preserve?anchors():null,savedSell=state.page==='items'?sellPosition():null,counts={};for(const r of (rows[moduleForPage(state.page)]||rows.loot))counts[r.item.category]=(counts[r.item.category]||0)+1;
+  const focused=document.activeElement,focusRow=focused?.closest('.card')?.dataset.row,focusFavorite=focused?.dataset.favorite,focusSellToggle=focused?.id==='sell-toggle',focusSellPage=focused?.dataset.sellPage;
   $('#category').innerHTML=`<option value="all">全部分类 · ${(rows[moduleForPage(state.page)]||rows.loot).length}</option>`+Object.entries(CATEGORIES).map(([k,n])=>`<option value="${k}">${n} · ${counts[k]||0}</option>`).join('');$('#category').value=view().category;
   if(!rows.crafts.some(r=>r.station?.id===view().station))view().station='all';
 
   for(const key of [moduleForPage(state.page)]){
     const lookup=key==='loot'&&inQuicklook()&&Boolean(state.search.trim());
-    visible[key]=(lookup?catalogRows:rows[key]).filter(matches);
+    const catalogSearch=state.page==='items'&&(Boolean(state.search.trim())||view().filter==='favorites');
+    visible[key]=(lookup||catalogSearch?catalogRows:rows[key]).filter(matches);
     if(key==='loot'){
       if(lookup){
-        const term=state.search.trim().toLowerCase(),query=aliases[term]||term;
-        const relevance=r=>Math.max(...[r.item.name,r.item.shortName,r.item.english,r.item.slug].filter(Boolean).map(t=>t.toLowerCase()===query?2:t.toLowerCase().startsWith(query)?1:0));
+        const term=state.search.trim().toLowerCase();
+        const relevance=r=>itemSearch.relevance(r,term);
         visible[key].sort((a,b)=>relevance(b)-relevance(a)||(b.slotValue??-Infinity)-(a.slotValue??-Infinity)||a.id.localeCompare(b.id));
       }
       else if(inQuicklook())visible[key]=visible[key].map(r=>({...r,quicklookScore:lootPriority(r,signal(r))})).sort(compareLootPriority);
-      else visible[key].sort((a,b)=>b.net-a.net||a.id.localeCompare(b.id));
+      else visible[key].sort((a,b)=>(b.net??-Infinity)-(a.net??-Infinity)||a.id.localeCompare(b.id));
     }
+    if(key==='flips'){
+      const descending=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)?b-a:Number.isFinite(a)?-1:Number.isFinite(b)?1:0;
+      visible[key].sort((a,b)=>(view().flipSort==='roi'?descending(a.roi,b.roi):0)||descending(a.unitProfit,b.unitProfit)||a.id.localeCompare(b.id));
+    }
+    const orderKey=JSON.stringify([state.market,state.page,state.search,view()]),previousOrder=displayedOrders.get(state.page);
+    if(preserve&&previousOrder?.key===orderKey)visible[key]=retainOrder(visible[key],previousOrder.ids);
+    displayedOrders.set(state.page,{key:orderKey,ids:visible[key].slice(0,limit[key]).map(row=>row.id)});
     $('#'+key+'-count').textContent=fmt(visible[key].length);
     if(key==='loot'&&inCloud()&&visible.loot.length){renderQuicklook();continue;}
     let message=inQuicklook()?'调整筛选，或搜索物品查价。':'尝试放宽分类、预算或解锁条件。',title='暂无符合条件的机会';
-    if(lookup){title='未找到物品';message='试试名称、简称或英文名。';}
+    if(lookup||catalogSearch){title='未找到物品';message='试试名称、拼音或英文名。';}
     if(!lookup&&view().filter==='favorites'){title='暂无收藏';message='点星标即可收藏。';}
     if(view().filter==='short'){title=signalsLoading?'正在核对涨价机会':'暂无符合条件的涨价机会';message='尝试放宽筛选，或稍后查看新行情。';}
-    updateCardList($('#'+key),visible[key].slice(0,limit[key]).map(card).join('')||`<div class="empty">${icon(view().filter==='favorites'?'star':'search')}<strong>${title}</strong><p>${message}</p>${key==='loot'&&inQuicklook()?'<button data-page="items">在物品一览中查找</button>':''}<button data-reset>重置筛选</button></div>`);
+    const listMarkup=visible[key].slice(0,limit[key]).map(card).join('')||`<div class="empty">${icon(view().filter==='favorites'?'star':'search')}<strong>${title}</strong><p>${message}</p>${key==='loot'&&inQuicklook()?'<button data-page="items">在物品一览中查找</button>':''}<button data-reset>重置筛选</button></div>`;
+    updateCardList($('#'+key),recommendationMarkup(preserve)+listMarkup);
     if(visible[key].length>limit[key])$('#'+key).insertAdjacentHTML('beforeend',`<button class="load-more" data-more="${key}">继续查看 ${Math.min(40,visible[key].length-limit[key])} 项 ${icon('arrow-down')}</button>`);
     if(savedAnchors){const a=savedAnchors[key],el=$('#'+key),target=[...el.querySelectorAll('.card')].find(c=>c.dataset.row===a.id);el.scrollTop=a.top;if(target)el.scrollTop+=target.getBoundingClientRect().top-el.getBoundingClientRect().top-a.offset;}
     else $('#'+key).scrollTop=0;
   }
+  if(state.page==='items'){restoreSellPosition(savedSell);sellCarousel?.sync();}
+  if(focusSellToggle&&!focused.isConnected&&!$('dialog[open]'))$('#sell-toggle')?.focus({preventScroll:true});
+  if(focusSellPage&&!focused.isConnected&&!$('dialog[open]'))$(`[data-sell-page="${focusSellPage}"]`)?.focus({preventScroll:true});
+  if(focusRow&&!focused.isConnected){const row=$$('.card').find(el=>el.dataset.row===focusRow);(focusFavorite?row?.querySelector('[data-favorite]'):row?.querySelector('.card-main'))?.focus({preventScroll:true});}
   $$('[data-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.filter===view().filter)));
   $('#favorite-count').textContent=state.favorites[state.market].length||'';renderFilterSummary();
-  $('#coverage').textContent='每5分钟刷新';
+  $('#coverage').textContent='每30秒检查行情';
 
   if(animateNext){motion.reflow($('#'+moduleForPage(state.page)),before);animateNext=false;}
 }
@@ -358,49 +436,110 @@ function renderFilterSummary(){
   const v=view(),chips=[];
   if(!inQuicklook()&&v.category!=='all')chips.push(['category',CATEGORIES[v.category]]);
   if(state.page==='crafts'&&v.station!=='all')chips.push(['station',data.stations[v.station]?.name||'制作设施']);
+  if(state.page==='flips'&&v.flipSource!=='all')chips.push(['flipSource',v.flipSource==='direct'?'只看直购':'只看兑换']);
+  if(state.page==='flips'&&v.hideLowOffers)chips.push(['hideLowOffers','隐藏低报价数']);
   if(view().includeEvents)chips.push(['events','含活动品']);
-  for(const [key,label] of [['minSlot','单格 ≥'],['minProfit','净利 ≥'],['budget','预算 ≤'],['maxHours','工时 ≤'],['onlyExecutable','条件已满足']]){
+  for(const [key,label] of [['minSlot','单格 ≥'],['minProfit','利润 ≥'],['budget','预算 ≤'],['maxHours','工时 ≤'],['onlyExecutable','条件已满足']]){
     if(inQuicklook()&&key==='minSlot')continue;
     const n=criteria()[key];if(n)chips.push([key,typeof n==='boolean'?label:label+' '+fmt(n)+(key==='maxHours'?'h':'')]);
   }
   const selected=activeRunTypes(v);
-  $('#filter-label').textContent=inQuicklook()?`筛选·${selected.length}`:'筛选';
-  $('#filter-button').setAttribute('aria-label',inQuicklook()?`筛选·${selected.length}，已勾选 ${selected.length} 种物品类型`:'筛选');
-  $('#filter-active').hidden=inQuicklook()||!chips.length;$('#filter-active').textContent=chips.length;
+  const count=inQuicklook()?selected.length:chips.length;
+  $('#filter-label').textContent='筛选';
+  $('#filter-button').setAttribute('aria-label',inQuicklook()?`筛选，已选 ${selected.length} 种物品类型`:'筛选');
+  $('#filter-button').title=inQuicklook()?selected.map(key=>SCAVENGING_CATEGORIES[key]||key).join('、'):'';
+  $('#filter-active').hidden=!count;$('#filter-active').textContent=count;
   $('#active-filters').hidden=!chips.length;$('#active-filters').innerHTML=chips.map(([key,label])=>`<button data-clear-filter="${key}" aria-label="移除${esc(label)}筛选">${esc(label)}${icon('x')}</button>`).join('');
 }
 
-function reading(){return $('dialog[open]')||Date.now()-lastInteraction<1500;}
-function updateStatus(){if(data)$('#status').textContent='同步 '+new Date(data.fetchedAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});}
+function updateStatus(){
+  if(!data)return;
+  const at=new Date(data.fetchedAt),time=at.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+  const archived=data.offlineSeed||at.toDateString()!==new Date().toDateString();
+  $('#status').textContent=archived?`快照 ${at.getMonth()+1}/${at.getDate()} ${time}`:'本站同步 '+time;
+}
 function warning(message){$('#warning').hidden=!message;$('#warning').textContent=message||'';$('#connection-dot').classList.toggle('offline',Boolean(message));}
 function queueApply(){
-  clearTimeout(applyTimer);
-  const pending=Boolean(pendingSnapshot||pendingSignals);$('#pending').hidden=!pending;
-  if(!pending){updateWindow.clear();return;}
-  updateWindow.start();
-  const left=updateWindow.remaining();
-  if(left<=0){applyPending();return;}
-  $('#pending-countdown').textContent=`${Math.ceil(left/1000)} 秒后自动更新`;
-  $('#pending').style.setProperty('--remaining',String(left/updateDelay));
-  applyTimer=setTimeout(queueApply,Math.min(1000,left));
+  const pending=Boolean(pendingDashboard);$('#pending').hidden=!pending;
+  if(!pending)return;
+  if(data&&document.hidden){
+    $('#pending-countdown').textContent='返回页面后更新';
+    $('#pending').style.setProperty('--remaining','1');return;
+  }
+  applyPending();
 }
 function applyPending(){
-  clearTimeout(applyTimer);updateWindow.clear();
-  const changed=Boolean(pendingSnapshot||pendingSignals);
-  if(pendingSignals){historyBook=pendingSignals.entries||{};signalsInfo=pendingSignals;pendingSignals=null;}
-  if(pendingLedger){ledger=pendingLedger;pendingLedger=null;}
-  signalCache.clear();itemSignalCache.clear();
-  if(pendingSnapshot){data=pendingSnapshot;pendingSnapshot=null;rebuild();updateStatus();}
-  if(changed){quicklookPlan=null;if(inCloud())animateNext=true;render(true);refreshOpenDetail();}$('#pending').hidden=true;
+  const bundle=pendingDashboard;if(!bundle||bundle.market!==state.market)return;
+  pendingDashboard=null;historyCache.invalidateMarket(state.market);
+  // No paint or await between snapshot, signals, ledger and their derived prices.
+  data=bundle.snapshot;historyBook=bundle.signals.entries||{};signalsInfo=bundle.signals;ledger=Array.isArray(bundle.ledger)?bundle.ledger:null;
+  ledgerRecovery.cancel();ledgerAbort?.abort();activeLedgerKey=JSON.stringify([bundle.market,bundle.modelVersion,bundle.ledgerRevision]);
+  if(ledger===null){
+    const key=activeLedgerKey,controller=new AbortController();ledgerAbort=controller;
+    dashboardClient.ledger(bundle,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(DASHBOARD_TIMEOUT_MS)])}).then(records=>{
+      if(controller.signal.aborted||key!==activeLedgerKey||bundle.market!==state.market)return;
+      ledger=records;signalCache.clear();
+    }).catch(error=>{
+      if(error.status===409&&!controller.signal.aborted&&key===activeLedgerKey&&bundle.market===state.market)ledgerRecovery.request(key);
+    });
+  }
+  rebuild();updateStatus();quicklookPlan=null;
+  render(true);refreshOpenDetail();loadDetailHistory(true);$('#pending').hidden=true;
+}
+function stageDashboard(bundle,revision=null){
+  if(bundle.market!==state.market)return;
+  pendingDashboard={...bundle,snapshot:applyCategoryMetadata(applyEventMetadata(bundle.snapshot))};
+  receivedRevision=bundle.revision??revision;
+  queueApply();
+}
+function reassessCurrentTime(){
+  if(document.hidden||!data)return;
+  // Re-evaluate the displayed batch independently of network backoff.
+  const elapsed=Date.now()-lastReassessedAt;
+  if(elapsed>=0&&elapsed<SIGNAL_RECHECK_MS)return;
+  lastReassessedAt=Date.now();cachedRows.invalidate(data);rebuild();quicklookPlan=null;render(true);refreshOpenDetail();loadDetailHistory();
+}
+function scheduleMarketPoll(delay=MARKET_POLL_MS){
+  clearTimeout(pollTimer);
+  if(document.hidden)return;
+  pollTimer=setTimeout(pollMarket,Math.max(MARKET_POLL_MS,Math.min(MARKET_POLL_MS*8,Number(delay)||MARKET_POLL_MS)));
+}
+async function pollMarket(){
+  clearTimeout(pollTimer);
+  if(document.hidden)return;
+  reassessCurrentTime();
+  if(pollBusy){scheduleMarketPoll();return;}
+  if(!data){if(busy)scheduleMarketPoll();else refresh();return;}
+  const market=state.market,controller=new AbortController();pollAbort=controller;pollBusy=true;
+  let delay=MARKET_POLL_MS;
+  try{
+    const status=await dashboardClient.status(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(MARKET_STATUS_TIMEOUT_MS)])});
+    if(controller.signal.aborted||document.hidden||market!==state.market)return;
+    // retryAfterMs controls collection, not this read-only version query.
+    if(status.revision!==receivedRevision){const outcome=await refresh(false,status);delay=Math.max(delay,outcome?.pollDelayMs||0);}
+    else {pollFailures=0;warning(status.warning||data.warning||data.collectionWarning||'');}
+  }catch(error){
+    if(!controller.signal.aborted&&market===state.market){
+      delay=MARKET_POLL_MS*2**Math.min(++pollFailures,3);
+      warning('行情暂未更新，保留上次成功快照。');
+    }
+  }finally{
+    if(pollAbort===controller){pollBusy=false;pollAbort=null;scheduleMarketPoll(delay);}
+  }
 }
 function refreshOpenDetail(){
   if(!detailRow||!$('#detail-dialog').open)return;
   const fresh=detailRow.catalog?catalogById.get(detailRow.id):Object.values(rows).flat().find(r=>r.id===detailRow.id);
-  if(!fresh)return;
+  if(!fresh){
+    historyCache.cancel();detailSequence++;
+    $('#detail-content').dataset.tone='neutral';
+    $('#detail-content').innerHTML=`<h2 id="detail-title">${esc(detailRow.item.name)}</h2><p>当前行情中已无这条路线，请重新搜索物品。</p>`;return;
+  }
   const scroll=$('#detail-content').scrollTop;
-  const expanded=$$('#detail-content details').map(d=>d.open);
+  const detailKey=(element,index)=>(element.closest('[data-route-id]')?.dataset.routeId||'')+':'+(element.dataset.materialKey||element.className+':'+index);
+  const expanded=new Set($$('#detail-content details').flatMap((d,n)=>d.open?[detailKey(d,n)]:[]));
   detailRow=fresh;renderDetailContent(fresh);historyDetail();
-  $$('#detail-content details').forEach((d,n)=>d.open=Boolean(expanded[n]));
+  $$('#detail-content details').forEach((d,n)=>d.open=expanded.has(detailKey(d,n)));
   $('#detail-content').scrollTop=scroll;
 }
 const nextPaint=()=>new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
@@ -409,38 +548,48 @@ function loadingPhase(phase,message){
   $$('#market-loader [data-stage]').forEach((el,index)=>{el.classList.toggle('current',index===phase);el.classList.toggle('done',index<phase);});
 }
 function finishLoading(){document.body.dataset.loading='false';$('#market-stage').setAttribute('aria-busy','false');if(!document.body.dataset.readyMs){document.body.dataset.readyMs=String(Math.round(performance.now()));performance.mark('radar-ready');}}
-async function refresh(force=false){
-  refreshAbort?.abort();refreshAbort=new AbortController();
+async function refresh(force=false,observedStatus=null){
+  if(busy)return;
+  refreshAbort?.abort();const controller=new AbortController();refreshAbort=controller;
   const seq=++sequence,market=state.market;busy=true;$('#refresh').disabled=true;$('#refresh').classList.add('spin');
+  let delay=MARKET_POLL_MS;
   if(!data){loading();$('#status').textContent='获取行情中';}
   try{
     if(!data){
       const cached=await dashboardClient.read(market);if(seq!==sequence)return;
       if(cached){
         loadingPhase(2,'正在还原市场情报');await nextPaint();if(seq!==sequence)return;
-        pendingSnapshot=applyCategoryMetadata(applyEventMetadata(cached.snapshot));pendingSignals=cached.signals;pendingLedger=cached.ledger||[];
-        applyPending();finishLoading();
+        stageDashboard(cached);finishLoading();
         warning(Date.now()-Date.parse(cached.snapshot.fetchedAt)>15*60000?'行情更新中，当前显示上次成功快照。':'');
       }
     }
-    const result=await dashboardClient.load(market,{signal:AbortSignal.any([refreshAbort.signal,AbortSignal.timeout(45000)])});if(seq!==sequence)return;
-    if(!data){loadingPhase(1,'正在核对价格与收益');await nextPaint();if(seq!==sequence)return;}
-    const snapshot=applyCategoryMetadata(applyEventMetadata(result.snapshot));
-    warning(snapshot.warning||snapshot.collectionWarning||(Date.now()-Date.parse(snapshot.fetchedAt)>15*60000?'行情更新中，当前显示上次成功快照。':''));
-    if(!data||force||snapshot.fetchedAt!==data.fetchedAt||snapshot.classificationRevision!==data.classificationRevision||result.signals.checkedAt!==signalsInfo.checkedAt){
-      pendingSnapshot=snapshot;pendingSignals=result.signals;pendingLedger=result.ledger||[];
-      if(data&&!force)queueApply();
-      else{
-        loadingPhase(2,'正在标记赚钱机会');await nextPaint();if(seq!==sequence)return;
-        applyPending();finishLoading();
-      }
+    let result,revision=observedStatus?.revision??null,notice=observedStatus?.warning||'';
+    if(force){
+      const collected=await dashboardClient.collect(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(COLLECT_TIMEOUT_MS)])});if(seq!==sequence)return;
+      if(collected.status==='failed')throw new Error(collected.warning||'上游暂未提供新行情');
+      result=collected.dashboard;notice=collected.warning||'';
+      if(!result)throw new Error('刷新结果缺少完整行情');
+      if(collected.status==='cooldown')toast(`刷新冷却中${collected.retryAfterMs>0?'，约 '+Math.ceil(collected.retryAfterMs/1000)+' 秒后可重试':''}。`);
+      else if(collected.status==='unchanged')toast('已检查上游，暂无新报价。');
+    }else{
+      if(!observedStatus){try{const status=await dashboardClient.status(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(MARKET_STATUS_TIMEOUT_MS)])});revision=status.revision;notice=status.warning||'';}catch(error){if(controller.signal.aborted)throw error;}}
+      result=await dashboardClient.load(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(DASHBOARD_TIMEOUT_MS)])});
     }
+    if(seq!==sequence||controller.signal.aborted)return;
+    if(!data){loadingPhase(1,'正在核对价格与利润');await nextPaint();if(seq!==sequence)return;}
+    const snapshot=applyCategoryMetadata(applyEventMetadata(result.snapshot));
+    warning(notice||snapshot.warning||snapshot.collectionWarning||(Date.now()-Date.parse(snapshot.fetchedAt)>15*60000?'行情更新中，当前显示上次成功快照。':''));
+    if(!data){loadingPhase(2,'正在标记赚钱机会');await nextPaint();if(seq!==sequence)return;}
+    stageDashboard({...result,snapshot},revision);finishLoading();pollFailures=0;
     const requested=params.get('item');if(requested&&data&&!detailRow){if(catalogById.has(requested))openDetail(requested);else toast('当前市场未找到这个物品。');params.delete('item');}
+    return {ok:true,pollDelayMs:delay};
   }catch(error){
-    if(seq!==sequence)return;
-    warning(`行情暂未更新：${error.message}${data?'。保留上次成功快照。':''}`);$('#status').textContent='等待恢复';
+    if(seq!==sequence||controller.signal.aborted||error.recovering===true)return;
+    if(!force)delay=MARKET_POLL_MS*2**Math.min(++pollFailures,3);
+    warning(`行情暂未更新：${error.message}${data?'。保留上次成功快照。':''}`);if(data)updateStatus();else $('#status').textContent='等待恢复';
     if(!data){$('#market-loader').classList.add('failed');$('#loading-title').textContent='情报连接中断';$('#loading-retry').hidden=false;}
-  }finally{if(seq===sequence){busy=false;$('#refresh').disabled=false;$('#refresh').classList.remove('spin');}}
+    return {ok:false,pollDelayMs:delay};
+  }finally{if(seq===sequence){busy=false;$('#refresh').disabled=false;$('#refresh').classList.remove('spin');if(!pollBusy)scheduleMarketPoll(delay);}}
 }
 function loading(){
   document.body.dataset.loading='true';$('#market-stage').setAttribute('aria-busy','true');$('#market-loader').classList.remove('failed');$('#loading-retry').hidden=true;
@@ -451,10 +600,10 @@ function loading(){
   $('#coverage').textContent='正在读取行情';
 
 }
-async function getHistory(item,market=state.market){
+async function getHistory(item,market=state.market,force=false){
   if(item.valuationId)item=data.items[item.valuationId];
-  const key=`${market}:${item.id}`,old=histories.get(key);if(old&&Date.now()-old.at<300000)return old;if(historyRequests.has(key))return historyRequests.get(key);
-  const task=api(`history?id=${item.id}`,market).then(result=>{histories.set(key,result);signalCache.clear();itemSignalCache.clear();return result;}).finally(()=>historyRequests.delete(key));historyRequests.set(key,task);return task;
+  const result=await historyCache.get(`${market}:${item.id}`,{force});
+  signalCache.clear();itemSignalCache.clear();return result;
 }
 let chartSeries=[],chartActive=-1;
 function chartMarkup(points){
@@ -484,9 +633,10 @@ function inspectChartPointer(event){
 }
 
 function historyDetail(){
-  if(!detailRow||!data)return;const r=detailRow,s=signal(r),h=historyFor(r.item);
+  if(!detailRow||!data||!$('#history-content'))return;const r=detailRow,s=signal(r),h=historyFor(r.item);
   if(r.item.currencyOnly){$('#history-content').innerHTML='<p>货币条目不提供跳蚤价格走势。</p>';return;}
-  $('#history-content').innerHTML=h?.points?`${chartMarkup(h.points)}<div class="history-summary"><span>7日常态 <strong>₽${fmt(s.baseline)}</strong></span><span>较常态 <strong>${percent(s.change7)}</strong></span><span>24h <strong>${percent(s.change24)}</strong></span></div>`:'<p>正在读取真实历史报价…</p>';
+  const summary=[Number.isFinite(s.baseline)?`<span>7日常态 <strong>${rub(s.baseline)}</strong></span>`:'',Number.isFinite(s.change7)?`<span>较常态 <strong>${percent(s.change7)}</strong></span>`:'',Number.isFinite(s.change24)?`<span>24h <strong>${percent(s.change24)}</strong></span>`:''].join('');
+  $('#history-content').innerHTML=h?.points?`${chartMarkup(h.points)}${summary?`<div class="history-summary">${summary}</div>`:''}`:'<p>正在读取真实历史报价…</p>';
 }
 
 function channelComparison(r){
@@ -494,7 +644,7 @@ function channelComparison(r){
   const difference=Number.isFinite(r.fleaReferenceNet)&&Number.isFinite(r.traderNet)?(fleaBest?r.fleaReferenceNet-r.traderNet:r.traderNet-r.fleaReferenceNet):null;
   const unavailable=r.status==='禁售'?'跳蚤禁售':r.status==='等级不足'?'跳蚤 Lv.'+Math.max(data.flea.minPlayerLevel||15,r.item.fleaLevel||0):'暂无可用报价';
   return `<section class="detail-section"><h3>卖给谁</h3><div class="channel-comparison">
-    <div class="${fleaBest?'chosen':''}"><span>跳蚤${fleaBest?icon('check'):''}</span><strong>₽${fmt(r.fleaReferenceNet)}</strong><small>${r.fleaNet===null?unavailable:'手续费 ₽'+fmt(r.fee)}</small></div>
+    <div class="${fleaBest?'chosen':''}"><span>跳蚤${fleaBest?icon('check'):''}</span><strong>₽${fmt(r.fleaReferenceNet)}</strong><small>${r.fleaNet===null?unavailable:'跳蚤手续费 ₽'+fmt(r.fee)}</small></div>
     <div class="${!fleaBest&&r.traderNet!==null?'chosen':''}"><span>${esc(vendor?.name||'商人')}${!fleaBest&&r.traderNet!==null?icon('check'):''}</span><strong>₽${fmt(r.traderNet)}</strong></div></div><div class="channel-difference"><span>较 ${fleaBest?esc(vendor?.name||'商人'):'跳蚤'}</span><b>${difference===null?'—':sign(difference)}</b></div></section>`;
 }
 function relatedRoutes(r){
@@ -504,8 +654,8 @@ function relatedRoutes(r){
   const routeMarkup=x=>{
     const made=x.item.id===r.item.id,tool=x.recipe?.find(m=>m.item.id===r.item.id)?.tool;
     const actor=x.kind==='craft'?x.station:x.trader,label=made?(x.kind==='craft'?'制作产出':x.isBarter?'兑换取得':'商人直购'):(tool?'作为工具':'作为材料');
-    const basis=x.kind==='craft'?'净利/批':'净利/次';
-    return `<button class="related-route" data-open="${esc(x.id)}">${image(x.item.image)}<span><strong>${esc(x.item.shortName||x.item.name)}</strong><small>${label} · ${esc(actor?.name||'未知')}${x.level?' '+(x.kind==='craft'?'Lv.'+x.level:loyaltyBadge(x.level,actor)):''}</small></span><span class="related-profit"><b class="${Number.isFinite(x.profit)&&x.profit<0?'negative':''}">${sign(x.profit)}</b><small>${basis}</small></span>${icon('chevron')}</button>`;
+    const basis=x.kind==='craft'?'利润/批':'利润/件',profit=x.kind==='flip'?x.unitProfit:x.profit;
+    return `<button class="related-route" data-open="${esc(x.id)}">${image(x.item.image)}<span><strong>${esc(x.item.shortName||x.item.name)}</strong><small>${label} · ${esc(actor?.name||'')}${x.level?' '+(x.kind==='craft'?'Lv.'+x.level:loyaltyBadge(x.level,actor)):''}</small></span><span class="related-profit"><b class="${Number.isFinite(profit)&&profit<0?'negative':''}">${sign(profit)}</b><small>${basis}</small></span>${icon('chevron')}</button>`;
   };
   return `<section class="detail-section"><h3>相关赚钱路线${routes.length?`<span class="count">${routes.length}</span>`:''}</h3>${presetLink}${routes.slice(0,5).map(routeMarkup).join('')}${routes.length>5?`<details class="more-routes"><summary>展开其余 ${routes.length-5} 条路线</summary>${routes.slice(5).map(routeMarkup).join('')}</details>`:''}</section>`;
 }
@@ -518,43 +668,114 @@ function flipExecution(r){
   const stateLabel=ready?'条件已满足':missing.length&&missing.every(x=>x==='待估值')?'待估值':'条件未满足';
   return `<section class="trade-execution" aria-label="交易条件"><div class="trade-execution-heading"><h3>交易条件</h3><span class="execution-state ${ready?'ready':'pending'}">${icon(ready?'check':'info')}${stateLabel}</span></div>
     <div class="trade-route"><div class="route-step"><span class="route-step-icon">${icon(r.isBarter?'box':'backpack')}</span><span><small>准备</small><strong>${r.isBarter?'兑换材料':'采购资金'}</strong></span></div>${icon('chevron','route-arrow')}<div class="route-step"><span><strong>${esc(r.trader?.name||'未知商人')}</strong><small>${Number.isFinite(r.level)?`${loyaltyBadge(r.level,r.trader)} · `:''}${r.isBarter?'兑换':'直购'} ×${fmt(r.count)}</small></span></div>${icon('chevron','route-arrow')}<div class="route-step"><span><strong>${esc(r.channel)}</strong><small>出售 ×${fmt(r.count)}</small></span></div></div>
-    <div class="trade-limit"><span>每轮限购</span><b>${Number.isFinite(r.limit)&&r.limit>0?fmt(r.limit):'未知'}</b></div>${executionConditions(r,false)}</section>`;
+    ${Number.isFinite(r.limit)&&r.limit>0?`<div class="trade-limit"><span>每轮限购</span><b>${fmt(r.limit)}</b></div>`:''}${executionConditions(r,false)}</section>`;
+}
+function acquisitionConditions(value){
+  const traderNames=new Set(['商人',...Object.values(data.traders).map(trader=>trader.name)]);
+  // The model combines local and recursive strings. Project only known local
+  // forms; eligibility and accumulated source limits remain model decisions.
+  const missing=(Array.isArray(value.missing)?value.missing:[]).filter(text=>{
+    if(typeof text!=='string')return false;
+    const level=text.match(/^(.+) LL\d+$/);
+    return text==='活动物品未启用'||text==='版本资格待确认'||/^跳蚤需要角色等级 \d+$/.test(text)||
+      /^任务待完成：/.test(text)||/^超过已知每轮限购 \d+ (件|次兑换)$/.test(text)||Boolean(level&&traderNames.has(level[1]));
+  });
+  return missing.length?`<ul class="acquisition-conditions">${[...new Set(missing)].map(text=>`<li>${esc(text)}</li>`).join('')}</ul>`:value.eligible===false?'<p class="acquisition-unavailable">条件未满足</p>':'';
+}
+function acquisitionMaterials(materials){
+  if(!Array.isArray(materials)||!materials.length)return '';
+  return `<div class="acquisition-materials">${materials.map(m=>{
+    const item=data.items[m.itemId];
+    const source=[m.sourceLabel,Number.isFinite(m.unitCost)?'单价 '+rub(m.unitCost):''].filter(Boolean).join(' · ');
+    return `<div class="acquisition-material"><button type="button" class="acquisition-material-link" data-open="${esc(m.itemId)}" data-detail-mode="buy"${item?'':' disabled'}>${image(item?.image,'')}<span><strong>${esc(item?.name||'物品')} ×${fmt(m.count)}</strong>${source?`<small>${esc(source)}</small>`:''}</span><b>${rub(m.cost)}</b>${icon('chevron')}</button></div>`;
+  }).join('')}</div>`;
+}
+function acquisitionMarkup(r){
+  const acquisition=collectAcquisitionRoutes(data,r.item.id,{...options(),onlyExecutable:false});
+  const routes=(acquisition.routes||[]).filter(route=>Number.isFinite(route.cost)&&!route.incomplete).sort((a,b)=>Number(b.eligible===true)-Number(a.eligible===true)||Number(b.id===acquisition.bestRouteId)-Number(a.id===acquisition.bestRouteId)||a.cost-b.cost||a.id.localeCompare(b.id));
+  return `<div class="acquisition-routes">${routes.map(route=>{
+    const quantity=Number.isFinite(route.receivedCount)&&route.receivedCount>1;
+    const facts=[quantity?'获得 '+fmt(route.receivedCount)+' 件':'',quantity&&Number.isFinite(route.unitCost)?'单价 '+rub(route.unitCost):'',Number.isFinite(route.buyLimit)?'限购 '+fmt(route.buyLimit):''].filter(Boolean);
+    return `<article class="acquisition-route${route.id===acquisition.bestRouteId?' chosen':''}" data-route-id="${esc(route.id)}"><div class="acquisition-route-heading"><h3>${esc(route.label)}</h3><strong>${rub(route.cost)}</strong></div>${facts.length?`<p class="acquisition-quantity">${facts.map(esc).join(' · ')}</p>`:''}${acquisitionConditions(route)}${acquisitionMaterials(route.materials)}</article>`;
+  }).join('')||'<p class="acquisition-empty">暂无价格</p>'}</div>`;
+}
+function tradeCostMarkup(r){
+  const flip=r.kind==='flip',craft=r.kind==='craft',chargedFee=r.channel==='跳蚤'?r.fee:0;
+  const gross=craft?(r.channel==='跳蚤'?r.item.price*r.count:r.traderNet):null;
+  const totalCost=craft&&Number.isFinite(r.purchase)&&Number.isFinite(chargedFee)?r.purchase+chargedFee:null;
+  const materialRows=(r.recipe||[]).map(m=>{
+    const source=m.tool?'可复用工具':[m.source,Number.isFinite(m.unitCost)?'单价 '+rub(m.unitCost):''].filter(Boolean).join(' · ');
+    return `<button class="cost-material" data-open="${esc(m.item.id)}">${image(m.item.image)}<span class="cost-material-name"><strong>${esc(m.item.name)} <em>×${fmt(m.count)}</em></strong>${source?`<small>${esc(source)}</small>`:''}</span><span class="cost-material-value"><b>${rub(m.tool?m.capital:m.cost)}</b>${m.tool?'<small>首购另计</small>':''}</span>${icon('chevron')}</button>`;
+  }).join('');
+  const costs=flip?`<span>${r.isBarter?'材料成本':'成本'}/件<b>${rub(r.unitPurchase)}</b></span><span class="cost-breakdown">跳蚤手续费/件<b>${rub(r.unitFee)}</b></span>`:`<span>收入/批<b>${rub(gross)}</b></span><span>成本/批<b>${rub(totalCost)}</b></span><span class="cost-breakdown">材料成本/批<b>${rub(r.purchase)}</b></span><span class="cost-breakdown">跳蚤手续费/批<b>${rub(chargedFee)}</b></span>`;
+  const materialAverage=r.isBarter&&Number.isFinite(r.singleMaterialCount)&&r.singleMaterialCount>0?`<span class="cost-breakdown">材料不亏均价<b>${rub(r.breakEvenMaterialUnitPrice)}</b></span>`:'';
+  return `<section class="detail-section"><h3>成本与材料${r.isBarter?'参考':''}${r.isBarter?`<span class="cost-output">每次产出 ×${fmt(r.count)}</span>`:''}</h3><div class="purchase-detail"><div class="trade-summary">${costs}${materialAverage}</div>${materialRows?`<div class="cost-materials">${materialRows}</div>`:''}</div></section>`;
 }
 function detailMarkup(r){
-  const i=r.item,loot=r.kind==='loot',craft=r.kind==='craft',s=signal(r);
-  const chargedFee=r.channel==='跳蚤'?r.fee:0,gross=r.channel==='跳蚤'?i.price*r.count:r.traderNet;
-  const totalCost=Number.isFinite(r.purchase)&&Number.isFinite(chargedFee)?r.purchase+chargedFee:null;
-  const materialRows=(r.recipe||[]).map(m=>`<button class="cost-material" data-open="${esc(m.item.id)}">${image(m.item.image)}<span class="cost-material-name"><strong>${esc(m.item.name)} <em>×${m.count}</em></strong><small>${m.tool?'可复用工具':`${esc(m.source)} · 单价 ₽${fmt(m.unitCost)}`}</small></span><span class="cost-material-value"><b>${m.tool?(m.capital===null?'待核价':'₽'+fmt(m.capital)):'₽'+fmt(m.cost)}</b>${m.tool?'<small>首购另计</small>':''}</span>${icon('chevron')}</button>`).join('');
-  return `<div class="detail-identity"><div class="item-picture">${image(i.art||i.image,i.name,'',i.image)}</div><div><h2 id="detail-title">${esc(i.name)}</h2><div class="item-category">${esc(CATEGORIES[i.category])} · ${esc(MARKETS[state.market])}${loot?` · ${i.width} × ${i.height} 格`:''}</div><div class="item-category">${tags(r,s)}</div></div></div>
-  <div class="detail-actions">${detailTrail.length?'<button id="detail-back">← 返回</button>':''}<button data-favorite="${i.id}">${icon('star')}${state.favorites[state.market].includes(i.id)?'已收藏':'收藏'}</button><button id="share-item">${icon('copy')}复制链接</button></div>
-  <div class="detail-metrics ${loot?'':'profit-focus'}"><div class="detail-metric"><small>${loot?'净利/个':craft?'净利/批':'净利/次'}</small><strong class="${!loot&&r.profit<0?'negative':''}">₽${fmt(loot?r.net:r.profit)}</strong></div>${loot?`<div class="detail-metric"><small>净利/格</small><strong>₽${fmt(r.slotValue)}</strong></div>`:''}</div>
-  ${r.kind==='flip'?flipExecution(r):''}
-  ${craft?`<section class="detail-section"><h3>制作条件</h3><div class="execution-detail"><div class="execution-overview"><strong>${esc(r.station?.name||'未知设施')} Lv.${r.level}</strong><span>产出 ×${r.count}</span></div><div class="craft-reference"><span>用时 <b>${duration(r.seconds)}</b></span><span>时薪 <b>${sign(r.hourly)}</b></span></div>${executionConditions(r)}</div></section>`:''}
-  ${loot?channelComparison(r):`<section class="detail-section"><h3>成本与材料</h3><div class="purchase-detail"><div class="trade-summary"><span>${r.channel==='跳蚤'?'出售收入':'商人收购'}${r.count>1?' ×'+r.count:''}<b>₽${fmt(gross)}</b></span><span>总成本<b>₽${fmt(totalCost)}</b></span><span class="cost-breakdown">${craft?'材料成本':'进货成本'}<b>₽${fmt(r.purchase)}</b></span><span class="cost-breakdown">手续费<b>₽${fmt(chargedFee)}</b></span></div>${materialRows?`<div class="cost-materials">${materialRows}</div>`:''}</div></section>`}
-  <section class="detail-section detail-market"><h3>行情走势<div class="chart-controls"><button data-days="7" class="${chartDays===7?'active':''}">7日</button><button data-days="30" class="${chartDays===30?'active':''}">30日</button></div></h3><div class="market-evidence"><div class="quote-reference"><span>跳蚤最低价<b>₽${fmt(i.price)}</b></span><span>24h均价<b>₽${fmt(i.average)}</b></span><span class="quote-count">${fmt(i.offers)} 条报价</span></div><div id="history-content"></div></div></section>
-  ${relatedRoutes(r)}
+  const i=r.item,loot=r.kind==='loot',craft=r.kind==='craft',flip=r.kind==='flip',s=signal(r),profit=flip?r.unitProfit:r.profit;
+  const quotes=[Number.isFinite(i.price)?`<span>跳蚤最低价<b>${rub(i.price)}</b></span>`:'',Number.isFinite(i.average)?`<span>24h均价<b>${rub(i.average)}</b></span>`:'',Number.isFinite(i.offers)?`<span class="quote-count">${fmt(i.offers)} 条报价</span>`:''].join('');
+  const sell=detailMode==='sell'?`<div class="detail-metrics ${loot?'':'profit-focus'}"><div class="detail-metric"><small>${loot?'利润/件':craft?'利润/批':'利润/件'}</small><strong class="${!loot&&profit<0?'negative':''}">${rub(loot?r.net:profit)}</strong></div>${loot?`<div class="detail-metric"><small>利润/格</small><strong>${rub(r.slotValue)}</strong></div>`:flip?`<div class="detail-metric"><small>倒货比</small><strong>${percent(r.roi)}</strong></div>`:''}</div>
+  ${flip?flipExecution(r):''}
+  ${craft?`<section class="detail-section"><h3>制作条件</h3><div class="execution-detail"><div class="execution-overview"><strong>${esc(r.station?.name||'设施')} Lv.${r.level}</strong><span>产出 ×${r.count}</span></div><div class="craft-reference"><span>用时 <b>${duration(r.seconds)}</b></span><span>时薪 <b>${sign(r.hourly)}</b></span></div>${executionConditions(r)}</div></section>`:''}
+  ${loot?channelComparison(r):tradeCostMarkup(r)}
+  <section class="detail-section detail-market"><h3>行情走势<div class="chart-controls"><button data-days="7" class="${chartDays===7?'active':''}">7日</button><button data-days="30" class="${chartDays===30?'active':''}">30日</button></div></h3><div class="market-evidence">${quotes?`<div class="quote-reference">${quotes}</div>`:''}${Number.isFinite(Date.parse(i.scan))?`<p class="detail-quote-time">${quoteTime(i.scan)}</p>`:''}<div id="history-content"></div></div></section>
+  ${relatedRoutes(r)}`:'';
+  return `<div class="detail-identity"><div class="item-picture">${image(i.art||i.image,i.name,'',i.image)}</div><div><h2 id="detail-title">${esc(i.name)}</h2><div class="item-category">${esc(CATEGORIES[i.category])} · ${esc(MARKETS[state.market])}${loot?` · ${i.width} × ${i.height} 格`:''}</div><div class="item-category">${detailMode==='sell'?tags(r,s):r.banned||i.types.includes('noFlea')?'<span class="tag banned-tag">跳蚤禁售</span>':''}</div></div></div>
+  <div class="detail-actions">${detailTrail.length?'<button id="detail-back">← 返回</button>':''}<button data-favorite="${i.id}" aria-pressed="${state.favorites[state.market].includes(i.id)}">${icon('star')}${state.favorites[state.market].includes(i.id)?'已收藏':'收藏'}</button><button id="share-item">${icon('copy')}复制链接</button></div>
+  <div id="detail-panel-sell" role="tabpanel" aria-labelledby="detail-tab-sell"${detailMode==='sell'?'':' hidden'}>${sell}</div><div id="detail-panel-buy" role="tabpanel" aria-labelledby="detail-tab-buy"${detailMode==='buy'?'':' hidden'}>${detailMode==='buy'?acquisitionMarkup(r):''}</div>
   ${commentThreadMarkup(i,state.market)}
   <div class="detail-source"><a class="source-link" href="https://tarkov.dev/item/${encodeURIComponent(i.slug)}?gameMode=${state.market}" target="_blank" rel="noreferrer">物品资料 ↗</a></div>`;
 }
 function renderDetailContent(r){
   const root=$('#detail-content'),template=document.createElement('template');template.innerHTML=detailMarkup(r);
-  root.dataset.tone=opportunityTone(r,signal(r))||'neutral';
+  const focus=root.contains(document.activeElement)?document.activeElement:null;
+  const focusKey=focus?{id:focus.id,open:focus.dataset.open,favorite:focus.dataset.favorite,days:focus.dataset.days,summary:focus.tagName==='SUMMARY'?focus.parentElement.dataset.materialKey||'more-routes':null}:null;
+  root.dataset.tone=detailMode==='sell'?opportunityTone(r,signal(r))||'neutral':'neutral';
+  root.dataset.direction=detailMode;
+  $$('[data-detail-tab]').forEach(tab=>{const selected=tab.dataset.detailTab===detailMode;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;});
   preserveImages(root,template.content);
-  const previous=root.querySelector('[data-comment-thread]'),next=template.content.querySelector('[data-comment-thread]');
-  if(previous&&next&&previous.dataset.commentThread===next.dataset.commentThread&&previous.dataset.commentMarket===next.dataset.commentMarket)next.replaceWith(previous);
-  root.replaceChildren(...template.content.childNodes);mountComments(root.querySelector('[data-comment-thread]'),account);
+  const previous=root.querySelector('[data-comment-thread]');
+  const children=[...template.content.children].map(next=>previous&&next.dataset.commentThread===previous.dataset.commentThread&&next.dataset.commentMarket===previous.dataset.commentMarket?previous:next);
+  if(previous&&children.includes(previous)){
+    // Keep the live comment form attached while its surrounding detail updates.
+    children.forEach((next,index)=>{const old=root.children[index];if(old===next)return;if(old&&old!==previous)old.replaceWith(next);else root.insertBefore(next,old||null);});
+    while(root.children.length>children.length)root.lastElementChild.remove();
+  }else reconcileChildren(root,children);
+  mountComments(root.querySelector('[data-comment-thread]'),account);
+  if(focusKey&&!focus.isConnected){
+    const replacement=[...root.querySelectorAll('button,input,summary,[tabindex]')].find(el=>
+      (focusKey.id&&el.id===focusKey.id)||(focusKey.open&&el.dataset.open===focusKey.open)||
+      (focusKey.favorite&&el.dataset.favorite===focusKey.favorite)||(focusKey.days&&el.dataset.days===focusKey.days)||
+      (focusKey.summary&&el.tagName==='SUMMARY'&&(el.parentElement.dataset.materialKey||'more-routes')===focusKey.summary));
+    (replacement||$('#detail-tab-'+detailMode)).focus({preventScroll:true});
+  }
 }
-async function openDetail(id,remember=true,source=document.activeElement){
+async function loadDetailHistory(force=false){
+  const request=++detailSequence;
+  if(!detailRow||detailMode!=='sell'||detailRow.item.currencyOnly||!$('#detail-dialog').open){historyCache.cancel();activeHistoryKey=null;return;}
+  const r=detailRow,market=state.market,key=market+':'+(r.item.valuationId||r.item.id);
+  if(force||activeHistoryKey!==key)historyCache.cancel();
+  activeHistoryKey=key;
+  const current=()=>request===detailSequence&&market===state.market&&detailRow?.id===r.id&&detailMode==='sell'&&$('#detail-dialog').open;
+  try{await getHistory(r.item,market,force);if(current())historyDetail();}catch(error){if(current()&&historyFor(r.item)?.points){historyDetail();return;}if(current()&&$('#history-content'))$('#history-content').innerHTML=`<p>${/404/.test(error.message)?'上游暂未提供该物品的价格历史。':'历史暂不可用：'+esc(error.message)}</p>`;}
+}
+function switchDetailMode(mode){
+  if(!detailRow||!['buy','sell'].includes(mode)||mode===detailMode)return;
+  const root=$('#detail-content');detailScroll[detailMode]=root.scrollTop;
+  detailMode=mode;renderDetailContent(detailRow);historyDetail();root.scrollTop=detailScroll[mode];
+  motion.play($('#detail-panel-'+mode),[{opacity:0},{opacity:1}],{duration:250,easing:'ease-out'});
+  loadDetailHistory();
+}
+async function openDetail(id,remember=true,source=document.activeElement,mode='sell'){
   const r=catalogById.get(id)||Object.values(rows).flat().find(r=>r.id===id);if(!r)return;
-  if(remember&&$('#detail-dialog').open&&detailRow&&detailRow.id!==id)detailTrail.push(detailRow.id);
-  detailRow=r;const request=++detailSequence,market=state.market;
+  if(remember&&$('#detail-dialog').open&&detailRow&&detailRow.id!==id)detailTrail.push({id:detailRow.id,mode:detailMode,scroll:$('#detail-content').scrollTop});
+  detailRow=r;detailMode=mode==='buy'?'buy':'sell';detailScroll={sell:0,buy:0};detailSequence++;
   const wasOpen=$('#detail-dialog').open;
   renderDetailContent(r);
   if(!wasOpen)motion.open($('#detail-dialog'),source);
   else {motion.swap($('#detail-content'),!remember);($('#detail-back')||$('#detail-dialog [data-close]')).focus({preventScroll:true});}
   $('#detail-content').scrollTop=0;historyDetail();
-  if(r.item.currencyOnly)return;
-  try{await getHistory(r.item,market);if(request===detailSequence&&market===state.market)historyDetail();}catch(error){if(request===detailSequence&&$('#history-content'))$('#history-content').innerHTML=`<p>${/404/.test(error.message)?'上游暂未提供该物品的价格历史。':'历史暂不可用：'+esc(error.message)}</p>`;}
+  await loadDetailHistory();
 }
 function closePanel(dialog,value='cancel'){
   return motion.close(dialog,value);
@@ -597,6 +818,10 @@ function showFilters(){
   if(quick){renderQuicklookTypeChoices(activeRunTypes(view()));$('#quicklook-ignore-flea-level').checked=view().ignoreFleaLevel;}
   for(const [id,key] of [['min-slot','minSlot'],['min-profit','minProfit'],['budget','budget'],['max-hours','maxHours']])$('#'+id).value=c[key]||'';
   $('#only-executable').checked=c.onlyExecutable||false;
+  $('#min-profit').parentElement.firstChild.textContent=state.page==='flips'?'最低利润/件 · ₽':'最低利润/批 · ₽';
+  $('#budget').parentElement.firstChild.textContent=state.page==='flips'?'进货预算/件 · ₽':'材料预算/批 · ₽';
+  $('#flip-source').value=view().flipSource;
+  $('#hide-low-offers').checked=view().hideLowOffers;
   $('#category').value=view().category;$('#include-events').checked=view().includeEvents;
   const stations=[...new Map(rows.crafts.filter(r=>r.station).map(r=>[r.station.id,r.station])).values()];
   $('#station-filter').innerHTML='<option value="all">全部设施</option>'+stations.map(st=>`<option value="${esc(st.id)}">${esc(st.name)}</option>`).join('');
@@ -615,23 +840,69 @@ async function importSettings(file){
     persist();syncControls();rebuild();render(true);closePanel($('#settings'),'cancel');toast('已导入角色条件、显示偏好与收藏。');
   }catch(error){toast('导入失败：'+error.message);}
 }
+// A completed external touch consumes its own click, before any target handlers.
+// Pointer movement and native scrolling remain available to the browser.
+let searchTap=null,searchDismissal=null,preserveSearchUntil=0,searchComposing=false,searchTimer;
+const searchArea=$('#monitor-toolbar .search'),searchInput=$('#search');
+document.addEventListener('pointerdown',event=>{
+  searchTap=null;searchDismissal=null;
+  if(event.pointerType!=='touch'||!event.isPrimary||document.activeElement!==searchInput||searchArea.contains(event.target))return;
+  // Some browsers commit composition during pointerdown's default focus change.
+  preserveSearchUntil=Date.now()+1400;
+  searchTap={id:event.pointerId,x:event.clientX,y:event.clientY,at:Date.now(),target:event.target,path:event.composedPath()};
+},{capture:true,passive:true});
+document.addEventListener('pointermove',event=>{
+  if(searchTap?.id===event.pointerId&&Math.hypot(event.clientX-searchTap.x,event.clientY-searchTap.y)>10)searchTap=null;
+},{capture:true,passive:true});
+document.addEventListener('pointercancel',()=>{searchTap=null;},{capture:true,passive:true});
+document.addEventListener('scroll',event=>{
+  if(searchTap&&event.target instanceof Element&&searchTap.path.includes(event.target))searchTap=null;
+},{capture:true,passive:true});
+document.addEventListener('pointerup',event=>{
+  const tap=searchTap;searchTap=null;
+  if(!tap||tap.id!==event.pointerId||Date.now()-tap.at>700||Math.hypot(event.clientX-tap.x,event.clientY-tap.y)>10)return;
+  searchDismissal={...tap,x:event.clientX,y:event.clientY,at:Date.now()};
+  preserveSearchUntil=Date.now()+600;
+  searchInput.blur();
+  if(tap.path.includes(document.activeElement)&&!searchArea.contains(document.activeElement))document.activeElement.blur?.();
+},{capture:true,passive:true});
+document.addEventListener('click',event=>{
+  const tap=searchDismissal;
+  if(!tap||Date.now()-tap.at>1000){searchDismissal=null;return;}
+  if(event.detail===0&&event.pointerType!=='touch')return;
+  const samePointer=event.pointerType==='touch'&&event.pointerId===tap.id;
+  const oldClick=(!event.pointerType||event.pointerType==='mouse')&&event.sourceCapabilities?.firesTouchEvents!==false&&
+    Math.hypot(event.clientX-tap.x,event.clientY-tap.y)<=18&&
+    (tap.target===event.target||tap.target.contains?.(event.target)||event.target.contains?.(tap.target));
+  if(!samePointer&&!oldClick)return;
+  searchDismissal=null;event.preventDefault();event.stopImmediatePropagation();
+  if(event.composedPath().includes(document.activeElement)&&!searchArea.contains(document.activeElement))document.activeElement.blur?.();
+},true);
+document.addEventListener('keydown',()=>{searchTap=null;searchDismissal=null;},true);
+
 document.addEventListener('click',event=>{
   const target=event.target.closest('button,[data-open]');
   if(!target)return;
-  if(target.dataset.open)openDetail(target.dataset.open,true,target);
+  if(target.dataset.sellPage){sellCarousel?.move(Number(target.dataset.sellPage));return;}
+  if(target.dataset.open){
+    if(target.dataset.sellId){sellReturnId=target.dataset.sellId;sellViewPosition=sellPosition();}
+    openDetail(target.dataset.open,true,target,target.dataset.detailMode||'sell');
+  }
+  if(target.id==='sell-toggle')toggleSellRecommendations();
+  if(target.dataset.detailTab)switchDetailMode(target.dataset.detailTab);
   if(target.dataset.page)switchPage(target.dataset.page);
-  if(target.id==='detail-back'&&detailTrail.length)openDetail(detailTrail.pop(),false);
+  if(target.id==='detail-back'&&detailTrail.length){const previous=detailTrail.pop();openDetail(previous.id,false,target,previous.mode);$('#detail-content').scrollTop=previous.scroll;}
   if(target.dataset.favorite){toggleFavorite(target.dataset.favorite);motion.favorite(target.dataset.favorite);}
   if(target.hasAttribute('data-open-settings'))showSettings();
 
   if(target.dataset.close)closePanel($('#'+target.dataset.close));
   if(target.dataset.settingsTab)settingsTab(target.dataset.settingsTab);
-  if(target.dataset.clearFilter){const key=target.dataset.clearFilter,v=view();if(key==='events')allViews().forEach(x=>x.includeEvents=false);else if(key==='category'||key==='station')v[key]='all';else view().criteria[key]=0;syncControls();rebuild();render();persist();}
+  if(target.dataset.clearFilter){const key=target.dataset.clearFilter,v=view();if(key==='events')allViews().forEach(x=>x.includeEvents=false);else if(['category','station','flipSource'].includes(key))v[key]='all';else if(key==='hideLowOffers')v.hideLowOffers=false;else view().criteria[key]=0;syncControls();rebuild();render();persist();}
   if(target.dataset.more){limit[target.dataset.more]+=40;render(true);}
   if(target.hasAttribute('data-reset'))resetCurrentFilters();
-  if(target.hasAttribute('data-retry'))refresh(true);
+  if(target.hasAttribute('data-retry'))refresh();
   if(target.dataset.days){chartDays=Number(target.dataset.days);$$('[data-days]').forEach(b=>b.classList.toggle('active',Number(b.dataset.days)===chartDays));historyDetail();}
-  if(target.dataset.quicklookView){view().quicklookView=target.dataset.quicklookView;animateNext=true;render();persist();}
+  if(target.dataset.quicklookView){view().quicklookView=target.dataset.quicklookView;view().quicklookViewRevision=RUN_VIEW_REVISION;animateNext=true;render();persist();}
   if(target.dataset.quicklookPreset){
     const v=view();
     Object.assign(v,toggleRunPreset(v,target.dataset.quicklookPreset));
@@ -644,26 +915,49 @@ document.addEventListener('click',event=>{
     view().filter=target.dataset.filter;animateNext=true;render();persist();
   }
   if(target.dataset.market&&target.dataset.market!==state.market){
-    clearTimeout(applyTimer);updateWindow.clear();
-    state.market=target.dataset.market;sequence++;detailSequence++;data=null;detailRow=null;detailTrail=[];historyBook={};ledger=[];signalCache.clear();pendingSnapshot=null;pendingSignals=null;pendingLedger=null;itemSignalCache.clear();
+    resetSellRecommendations();
+    historyCache.cancel();refreshAbort?.abort();pollAbort?.abort();pollAbort=null;pollBusy=false;busy=false;clearTimeout(pollTimer);
+    state.market=target.dataset.market;sequence++;detailSequence++;data=null;detailRow=null;detailTrail=[];detailMode='sell';historyBook={};ledger=null;ledgerRecovery.cancel();ledgerAbort?.abort();activeLedgerKey=null;signalCache.clear();pendingDashboard=null;receivedRevision=null;pollFailures=0;sellRecommendations=[];displayedOrders.clear();itemSignalCache.clear();
     catalogRows=[];catalogById=new Map();routeIndex=new Map();for(const p of PAGES)screenScroll[p]={list:0,cloud:0};
     signalsInfo={checked:0,total:0};limit={loot:40,flips:30,crafts:30};rows={loot:[],flips:[],crafts:[]};syncControls();loading();warning('');$('#pending').hidden=true;
-    history.replaceState(null,'',`?market=${state.market}&view=${state.page}`);persist();refresh();
+    history.replaceState(null,'',`?market=${state.market}&view=${state.page}`);saveNavigation();persist();refresh();
   }
 });
-document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target.matches('.card-main')){e.preventDefault();openDetail(e.target.dataset.open);}if(e.key==='/'&&!$('dialog[open]')&&!/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('#search').focus();}});
-for(const el of [$('.columns')])el.addEventListener('scroll',()=>{lastInteraction=Date.now();if(pendingSnapshot||pendingSignals)queueApply();},true);
-$('#detail-dialog').addEventListener('close',()=>{detailRow=null;detailTrail=[];detailSequence++;signalCache.clear();render(true);if(pendingSnapshot||pendingSignals)queueApply();});
-let searchTimer;
-$('#search').addEventListener('input',e=>{state.search=e.target.value;limit={loot:40,flips:30,crafts:30};clearTimeout(searchTimer);searchTimer=setTimeout(()=>{render();persist();},100);});
-$('#search-clear').addEventListener('click',()=>{clearTimeout(searchTimer);state.search='';$('#search').value='';limit={loot:40,flips:30,crafts:30};render();persist();$('#search').focus();});
-$('#search').addEventListener('keydown',e=>{if(e.key==='Escape'&&state.search){e.preventDefault();$('#search-clear').click();}});
+document.addEventListener('keydown',e=>{
+  if((e.key==='Enter'||e.key===' ')&&e.target.matches('.card-main')){e.preventDefault();openDetail(e.target.dataset.open);}
+  if(e.key==='/'&&!$('dialog[open]')&&!/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('#search').focus();}
+  if(e.target.matches('[data-detail-tab]')&&['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){
+    e.preventDefault();const mode=e.key==='Home'?'sell':e.key==='End'?'buy':detailMode==='sell'?'buy':'sell';
+    switchDetailMode(mode);$('#detail-tab-'+mode).focus({preventScroll:true});
+  }
+});
+$('#detail-dialog').addEventListener('close',()=>{
+  historyCache.cancel();const returnId=sellReturnId;sellReturnId=null;
+  detailRow=null;detailTrail=[];detailMode='sell';detailSequence++;signalCache.clear();render(true);if(pendingDashboard)queueApply();
+  if(returnId&&state.page==='items'&&sellExpanded)requestAnimationFrame(()=>{
+    if(state.page!=='items'||!sellExpanded||$('dialog[open]'))return;
+    const target=$$('#sell-track [data-sell-id]').find(el=>el.dataset.sellId===returnId);
+    (target||$('#sell-track')||$('#sell-toggle'))?.focus({preventScroll:true});
+  });
+});
+function scheduleSearch(){
+  state.search=searchInput.value;limit={loot:40,flips:30,crafts:30};clearTimeout(searchTimer);
+  if(searchComposing)return;
+  searchTimer=setTimeout(()=>{searchTimer=null;render(Date.now()<preserveSearchUntil);persist();},100);
+}
+searchInput.addEventListener('focus',()=>{preserveSearchUntil=0;});
+searchInput.addEventListener('compositionstart',()=>{searchComposing=true;clearTimeout(searchTimer);});
+searchInput.addEventListener('compositionend',()=>{searchComposing=false;scheduleSearch();});
+searchInput.addEventListener('input',e=>{if(e.isComposing)searchComposing=true;scheduleSearch();});
+$('#search-clear').addEventListener('click',()=>{clearTimeout(searchTimer);searchComposing=false;state.search='';searchInput.value='';limit={loot:40,flips:30,crafts:30};render();persist();searchInput.focus({preventScroll:true});});
+searchInput.addEventListener('keydown',e=>{if(!searchComposing&&!e.isComposing&&e.keyCode!==229&&e.key==='Escape'&&state.search){e.preventDefault();$('#search-clear').click();}});
 $('#refresh').addEventListener('click',()=>refresh(true));$('#apply-pending').addEventListener('click',applyPending);
+$('#flip-sort').addEventListener('change',e=>{view().flipSort=normalizeFlipSort(e.target.value);displayedOrders.delete('flips');animateNext=true;render(true);persist();});
 $('#fullscreen').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{toast('当前窗口不支持全屏，可放大浏览器窗口。');}});
 $('#settings-button').addEventListener('click',showSettings);$('#filter-button').addEventListener('click',showFilters);
 $('#profile-form').addEventListener('submit',e=>{
   e.preventDefault();if(e.submitter?.value!=='save'){closePanel($('#settings'));return;}
-  state.profiles[state.market]=profileFromForm();persist();rebuild();render(true);closePanel($('#settings'),'save');toast('已按你的条件重新计算');
+  state.profiles[state.market]=profileFromForm();persist();rebuild();render(true);refreshOpenDetail();closePanel($('#settings'),'save');toast('已按你的条件重新计算');
 });
 $('#reset-progress').addEventListener('click',()=>renderProfileInputs(resolveTradingProfile(profileFromForm(),data,true)));
 $('#stations-all').addEventListener('click',()=>$$('[data-production]').forEach(e=>e.checked=true));
@@ -672,7 +966,7 @@ $('#traders-max').addEventListener('click',()=>$$('[data-trader]').forEach(e=>e.
 $('#tasks-all').addEventListener('change',e=>{$$('[data-task]').forEach(t=>t.checked=e.target.checked);taskSelectionSummary();});
 $('#task-settings').addEventListener('change',taskSelectionSummary);
 $('#task-search').addEventListener('input',e=>{const q=e.target.value.trim().toLocaleLowerCase();$$('[data-task-label]').forEach(l=>l.hidden=!l.textContent.toLocaleLowerCase().includes(q));$('#tasks-empty').hidden=$$('[data-task-label]').some(l=>!l.hidden);});
-$('#settings').addEventListener('close',()=>{if(pendingSnapshot||pendingSignals)queueApply();});
+$('#settings').addEventListener('close',()=>{if(pendingDashboard)queueApply();});
 $('#filter-form').addEventListener('submit',e=>{
   e.preventDefault();if(e.submitter?.value!=='save'){closePanel($('#filters'));return;}
   allViews().forEach(v=>v.includeEvents=$('#include-events').checked);
@@ -683,6 +977,7 @@ $('#filter-form').addEventListener('submit',e=>{
   }
   else view().category=$('#category').value;
   if(state.page==='crafts')view().station=$('#station-filter').value;
+  if(state.page==='flips'){view().flipSource=normalizeFlipSource($('#flip-source').value);view().hideLowOffers=normalizeHideLowOffers($('#hide-low-offers').checked);}
   view().criteria={minSlot:inQuicklook()?0:Number($('#min-slot').value)||0,minProfit:Number($('#min-profit').value)||0,budget:Number($('#budget').value)||0,maxHours:Number($('#max-hours').value)||0,onlyExecutable:$('#only-executable').checked};
   animateNext=true;syncControls();rebuild();render();persist();closePanel($('#filters'),'save');
 });
@@ -695,15 +990,19 @@ $('#detail-content').addEventListener('change',e=>{
   const key='completedTasks',id=e.target.dataset.taskComplete;if(!id)return;
   const list=state.profiles[state.market][key];
   if(e.target.checked&&!list.includes(id))list.push(id);else if(!e.target.checked)state.profiles[state.market][key]=list.filter(x=>x!==id);
-  persist();const previous=detailRow?.id;rebuild();if(previous)openDetail(previous);
+  persist();rebuild();render(true);refreshOpenDetail();
 });
 $('#detail-content').addEventListener('click',async e=>{if(e.target.closest('#share-item')&&detailRow){try{await navigator.clipboard.writeText(`${location.origin}/?market=${state.market}&view=items&item=${detailRow.item.id}`);toast('物品链接已复制');}catch{toast('复制不可用，可从地址栏分享网页。');}}});
 $('#export-settings').addEventListener('click',exportSettings);$('#import-settings').addEventListener('click',()=>$('#import-file').click());$('#import-file').addEventListener('change',e=>importSettings(e.target.files[0]));
 
-window.addEventListener('online',()=>refresh());window.addEventListener('offline',()=>warning('网络已离线，保留上次成功行情。'));
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&data&&Date.now()-Date.parse(data.fetchedAt)>300000&&!busy)refresh();});
-document.addEventListener('error',e=>{if(e.target.tagName==='IMG'){const img=e.target;if(img.dataset.fallback){const fallback=img.dataset.fallback;delete img.dataset.fallback;img.src=fallback;return;}if(!img.dataset.retried){img.dataset.retried='true';setTimeout(()=>{if(img.isConnected)img.src=img.getAttribute('src');},2500);return;}img.style.opacity='.15';img.title='图片暂不可用';}},true);
-document.addEventListener('load',e=>{if(e.target.tagName==='IMG'){e.target.style.opacity='';e.target.removeAttribute('title');}},true);
+window.addEventListener('online',()=>{pollFailures=0;if(!document.hidden)pollMarket();});window.addEventListener('offline',()=>warning('网络已离线，保留上次成功行情。'));
+document.addEventListener('visibilitychange',()=>{
+  searchTap=null;searchDismissal=null;
+  if(document.hidden){clearTimeout(pollTimer);pollAbort?.abort();return;}
+  queueApply();pollMarket();
+});
+installImageRecovery();
+sellCarousel=createRecommendationCarousel({getTrack:()=>$('#sell-track'),canRotate:()=>state.page==='items'&&sellExpanded&&!$('dialog[open]')});
 if(params.get('view')!==state.page){params.set('view',state.page);history.replaceState(null,'',`?${params}`);}
 for(const type of ['pointermove','pointerdown'])$('#detail-content').addEventListener(type,inspectChartPointer);
 $('#detail-content').addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&e.target.closest('.history-chart')&&!e.relatedTarget?.closest?.('.history-chart')){$('#chart-tooltip')?.setAttribute('hidden','');$('#chart-cursor')?.setAttribute('hidden','');}});
@@ -713,6 +1012,8 @@ new ResizeObserver(()=>{
   cancelAnimationFrame(quicklookResizeFrame);
   quicklookResizeFrame=requestAnimationFrame(()=>{if(inCloud()&&data&&visible.loot.length)renderQuicklook();});
 }).observe($('#loot'));
-icons();syncControls();saveGuest();loading();
+icons();syncControls();saveNavigation();saveGuest();loading();
 account=createAccountUI({getSettings:accountSettings,applySettings:applyAccountSettings,getGuestSettings:guestSettings,saveGuest,toast,canRefresh:()=>!$('dialog[open]'),openDialog:dialog=>motion.open(dialog),closeDialog:closePanel,animatePane:root=>motion.swap(root)});
-account.start();refresh();setInterval(()=>{if(!busy&&!document.hidden)refresh();},300000);
+account.start();if(!document.hidden)refresh();
+// Signal expiry remains independent of network backoff.
+setInterval(()=>{if(!document.hidden)reassessCurrentTime();},SIGNAL_RECHECK_MS);

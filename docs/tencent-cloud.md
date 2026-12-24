@@ -1,14 +1,16 @@
-# 腾讯云香港部署
+# 既有腾讯云实例维护
 
-公测入口：**[塔科夫赚钱监控](https://tarkovlootradar.lanluz.xin/)**，管理入口为 **[/admin/](https://tarkovlootradar.lanluz.xin/admin/)**。
+此文用于维护既有 Linux 实例。Windows 独立运行和固定域名部署见[部署与回退](deployment.md)。
 
-使用轻量应用服务器运行 Node 服务和 Nginx，无需另购数据库。现有 Sites 预览与腾讯云数据独立，正式访问以上述入口为准。
+轻量应用服务器使用 Node 服务和 Nginx，无需另购数据库。Sites 预览与独立站点数据分开。
 
-新迭代先在本机预览，检查确认后再上传发布。评论使用 Node 24 内置 SQLite，数据留在 `/var/lib/tarkov-radar/community/`；图片缓存位于数据目录的 `media/`，可重新生成。生产打包会生成压缩、带内容版本的客户端资源，自动使用一年缓存；入口 HTML 每次验证，发布后自动取得新资源。
+更新器自带资源与服务检查。切换前确认备份和回退路径。
+
+新迭代由PM先整合并执行相关验收测试，修复复测后交用户体验。用户确认当前交付没问题后直接出包；上线仍需单独指令。评论使用 Node 24 内置 SQLite，数据留在 `/var/lib/tarkov-radar/community/`；图片缓存位于数据目录的 `media/`，可重新生成。生产打包会生成压缩、带内容版本的客户端资源，自动使用一年缓存；入口 HTML 每次验证，发布后自动取得新资源。
 
 ## 现有实例更新
 
-本机执行 `node scripts/package-update.mjs 20261023`，把生成的更新包上传到 `/home/ubuntu`，按包内「执行说明.txt」操作。更新器检查包、备份数据、切换程序并验证账号与资源，失败恢复原程序。账号、会话、评论、邮件配置、图片缓存和现有 Nginx 域名配置由服务器保留；更新包不含私密数据。
+本机执行 `node scripts/package-update.mjs 20261026 outputs/tarkov-update-20261026-v13.tar.gz`，日期对应 `docs/releases/` 下的更新说明。把生成的压缩包与同名 `.sha256` 文件一起上传到 `/home/ubuntu`，按包内「执行说明.txt」操作。更新器检查包、备份数据、切换程序并验证账号与资源，核心检查失败恢复原程序。账号、会话、评论、邮件配置、图片缓存和现有 Nginx 域名配置由服务器保留；更新包不含私密数据。
 
 域名通过 Cloudflare 代理，SSL/TLS 使用完全（严格）。Nginx 的域名站点只信任 Cloudflare 官方网段的真实 IP 头，避免玩家共用同一个限流计数。域名证书使用 `/etc/letsencrypt/live/radar-domain/`，自动续期已验证。需要重新配置时使用 `deploy/tencent/setup-domain.sh`。
 
@@ -125,14 +127,17 @@ systemctl list-timers --all | grep certbot
 | 重启服务 | `sudo systemctl restart tarkov-radar` |
 | 备份计划 | `systemctl list-timers tarkov-radar-backup.timer` |
 | 收益备份 | `/var/backups/tarkov-radar/ledger-*.tar.gz` |
+| 报价与收益完整备份（v13起） | `/var/backups/tarkov-radar/market-*.tar.gz`，内部为 `quote-history/` 与 `ledger/` |
 | 分类与密码摘要备份 | `/var/backups/tarkov-radar/admin-*.tar.gz` |
 | 评论备份 | `/var/backups/tarkov-radar/comments-*.sqlite` |
 | 账号与条件备份 | `/var/backups/tarkov-radar/accounts-*.sqlite` |
 | 当前版本 | `/opt/tarkov-radar/current/RELEASE.json` |
 
-每天01:15 UTC（北京时间09:15）附近备份已结束日期的收益档案、管理员配置、账号与评论，保留约14天；当日收益档案在次日纳入。账号和评论通过 SQLite 在线备份保存，包含 WAL 已提交数据。同盘备份只能应对误改，需定期把备份下载到本机；退订或销毁服务器前先保存数据。管理备份包含 SMTP 授权码，应私下保管。
+每天01:15 UTC（北京时间09:15）附近备份逐条报价、收益档案、管理员配置、账号与评论，备份版本保留约14天。每份报价备份含服务器当时保留的至少30天记录，也包含正在更新的当日完整文件；索引从已复制的日文件重新生成。备份期间服务器继续采集，因此不同文件不是数据库级同一瞬间事务。账号和评论采用 SQLite 在线备份，包含 WAL 已提交数据。全部生成成功后才发布归档并清理旧备份；flock防止定时与手动备份重叠。目录0700、文件0600；SMTP配置与账号库私下保管。同盘备份需另行下载，不能应对服务器销毁。
 
-升级：上传新包，解压到新的目录，再运行安装器。它会切换版本并做存活检查，失败时回退已有旧版本；随后仍要执行完整核验。若存活正常但业务有问题，停止服务，将 `current` 链接切回 `/opt/tarkov-radar/releases/` 中核实过的旧版本，重启后再次核验。安装器保留已有 Nginx 网站配置。
+恢复验证先解压 `market-*.tar.gz` 到空临时目录，核对三市场日文件、索引及最新日期，再用当前程序读取单品历史。正式数据恢复前停止服务并备份现有目录；不得把演练目录直接覆盖生产。新版本启动会在对外监听前重建报价索引；每小时清理完全过期的行情和媒体缓存。详细边界见[采集说明](collection.md)。
+
+升级：上传更新包，解压后运行包内`publish.sh`，不用全新安装脚本。它停止写入并备份数据，再切换版本；核心检查失败恢复旧程序。若存活正常但业务有问题，停止服务，将 `current` 链接切回 `/opt/tarkov-radar/releases/` 中核实过的旧版本，重启后再次核验。程序回退不自动还原数据；数据恢复使用部署前备份，保留失败现场。域名及现有 Nginx 配置不变。
 
 首次升级账号功能时，将现有 `/etc/nginx/sites-available/tarkov-radar` 中的 `client_max_body_size` 从 `8k` 调整为 `512k`，执行 `sudo nginx -t` 通过后再重新加载 Nginx。完整的玩家条件可能超过8KB；应用仍独立限制登录、评论等小请求与账号设置请求的大小。新安装模板已包含此调整。
 

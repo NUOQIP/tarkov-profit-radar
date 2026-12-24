@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,rm } from 'node:fs/promises';
+import { mkdtemp,rm,readFile,writeFile,readdir } from 'node:fs/promises';
+import {randomBytes,scryptSync} from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { localStore } from './local-store.mjs';
-import { passwordCredential,verifyPassword } from './admin-auth.mjs';
+import { passwordCredential,verifyPassword,savePasswordCredential } from './admin-auth.mjs';
 import { createAdminHandler } from './admin-service.mjs';
 import { createRadarServer,secureRequest } from './http-server.mjs';
 import { saveItemOverride,readItemOverrides,applyItemOverrides } from './item-overrides.mjs';
@@ -21,8 +22,35 @@ const data=market=>({market,version:2,modelVersion:MODEL_VERSION,fetchedAt:new D
 async function fixture(t){const path=await mkdtemp(join(tmpdir(),'radar-admin-test-')),store=localStore(path);t.after(()=>rm(path,{recursive:true,force:true}));return {path,store};}
 test('password hashes are salted, verified and reject malformed input',async()=>{
   const a=await passwordCredential('test-password-strong'),b=await passwordCredential('test-password-strong');
+  assert.equal(a.version,2);
   assert.notEqual(a.hash,b.hash);assert.equal(await verifyPassword('test-password-strong',a),true);assert.equal(await verifyPassword('wrong-password',a),false);
   assert.equal(await verifyPassword({},a),false);await assert.rejects(passwordCredential('short'));await assert.rejects(passwordCredential('a'.repeat(129)));
+});
+
+test('legacy admin hashes migrate after a correct login without changing the password',async t=>{
+  const {path,store}=await fixture(t),credentialFile=join(path,'credentials.json'),password='legacy-admin-passphrase';
+  const salt=randomBytes(32).toString('hex'),legacy={version:1,salt,hash:scryptSync(password,salt,64,{N:32768,r:8,p:1,maxmem:64*1024*1024}).toString('hex')};
+  await writeFile(credentialFile,JSON.stringify(legacy));assert(await verifyPassword(password,legacy));
+  const server=createRadarServer(store,new Map(),{adminHandler:createAdminHandler(store,{credentialFile})});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const origin='http://127.0.0.1:'+server.address().port,login=value=>fetch(origin+'/admin/api/login',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({password:value})});
+  const wrong=await login('incorrect-password');assert.equal(wrong.status,401);await wrong.arrayBuffer();
+  assert.deepEqual(JSON.parse(await readFile(credentialFile,'utf8')),legacy);
+  const success=await login(password);assert.equal(success.status,200);
+  const cookie=success.headers.get('set-cookie').split(';')[0];await success.arrayBuffer();
+  const upgraded=JSON.parse(await readFile(credentialFile,'utf8'));assert.equal(upgraded.version,2);assert(await verifyPassword(password,upgraded));assert(!JSON.stringify(upgraded).includes(password));
+  const session=await fetch(origin+'/admin/api/session',{headers:{Cookie:cookie}});assert.equal((await session.json()).authenticated,true);
+  assert.deepEqual((await readdir(path)).filter(name=>name.endsWith('.lock')||name.endsWith('.tmp')),[]);
+});
+
+test('a stale admin hash upgrade cannot overwrite a simultaneous password reset',async t=>{
+  const {path}=await fixture(t),file=join(path,'credentials.json');
+  const old=await passwordCredential('old-admin-passphrase'),replacement=await passwordCredential('new-admin-passphrase');
+  await savePasswordCredential(file,old);
+  const [reset,stale]=await Promise.all([savePasswordCredential(file,replacement),savePasswordCredential(file,old,{expected:old})]);
+  assert.equal(reset,true);assert.equal(typeof stale,'boolean');assert.deepEqual(JSON.parse(await readFile(file,'utf8')),replacement);
+  assert.equal(await savePasswordCredential(file,old,{expected:old}),false);
+  assert.equal(await verifyPassword('old-admin-passphrase',replacement),false);
 });
 test('manual classifications persist, inherit to presets, and restore without modifying source',async t=>{
   const {store,path}=await fixture(t),source=data('pve'),original=structuredClone(source);

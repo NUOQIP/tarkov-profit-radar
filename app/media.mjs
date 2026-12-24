@@ -7,6 +7,57 @@ export function mediaUrl(value){
     return filename.test(name)?'/media/v1/'+name:'';
   }catch{return '';}
 }
+// The image proxy cools a failed URL for 15 seconds. Wait beyond that window
+// before retrying, and keep recovery on the IMG that card updates preserve.
+export function installImageRecovery(root=document,{window:browser=globalThis.window,now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout}={}){
+  const states=new WeakMap(),pending=new Set(),delays=[16000,32000,60000];
+  const paused=()=>root.hidden||browser?.navigator?.onLine===false;
+  function cancel(img,state){
+    if(state.timer!==null)clearTimer(state.timer);
+    state.timer=null;pending.delete(img);
+  }
+  function schedule(img,state){
+    if(state.timer!==null||!state.failed||!img.isConnected||paused())return;
+    if(state.attempts>=delays.length){img.style.opacity='.15';img.title='图片暂不可用';return;}
+    pending.add(img);
+    state.timer=setTimer(()=>{
+      state.timer=null;pending.delete(img);
+      if(!img.isConnected||paused()||!state.failed)return;
+      state.attempts++;
+      img.src=state.primary;
+    },Math.max(0,state.due-now()));
+  }
+  function onError(event){
+    const img=event.target;if(img?.tagName!=='IMG')return;
+    let state=states.get(img);
+    if(!state){state={primary:img.dataset.imageKey||img.getAttribute('src'),attempts:0,timer:null,failed:false};states.set(img,state);}
+    cancel(img,state);state.failed=true;state.lastFailure=now();
+    const fallback=img.dataset.fallback;
+    if(fallback&&fallback!==img.getAttribute('src')){img.src=fallback;return;}
+    state.due=now()+(delays[state.attempts]??delays.at(-1));
+    schedule(img,state);
+  }
+  function onLoad(event){
+    const img=event.target;if(img?.tagName!=='IMG'||!img.naturalWidth)return;
+    const state=states.get(img);if(state)cancel(img,state);
+    states.delete(img);delete img.dataset.retried;
+    img.style.opacity='';if(img.title==='图片暂不可用')img.removeAttribute('title');
+  }
+  function resume(){
+    if(paused())return;
+    for(const img of root.querySelectorAll('img')){
+      const state=states.get(img);if(!state?.failed)continue;
+      state.attempts=0;state.due=Math.max(now(),state.lastFailure+delays[0]);schedule(img,state);
+    }
+  }
+  root.addEventListener('error',onError,true);root.addEventListener('load',onLoad,true);
+  root.addEventListener('visibilitychange',resume);browser?.addEventListener('online',resume);
+  return ()=>{
+    root.removeEventListener('error',onError,true);root.removeEventListener('load',onLoad,true);
+    root.removeEventListener('visibilitychange',resume);browser?.removeEventListener('online',resume);
+    for(const img of pending)cancel(img,states.get(img));
+  };
+}
 export function preserveImages(previous,next){
   const pictures=new Map();
   for(const img of previous.querySelectorAll('img')){

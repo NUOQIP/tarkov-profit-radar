@@ -1,15 +1,16 @@
 import nodemailer from 'nodemailer';
-import {readFile,mkdir,writeFile,rename,chmod} from 'node:fs/promises';
+import {readFile,mkdir,writeFile,rename,chmod,unlink} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import {dirname} from 'node:path';
 import {normalizeEmail} from './accounts-store.mjs';
 const fail=(status,message)=>Object.assign(new Error(message),{status});
 export const MAIL_PRESETS={qq:{host:'smtp.qq.com',port:465},exmail:{host:'smtp.exmail.qq.com',port:465},netease163:{host:'smtp.163.com',port:465},netease126:{host:'smtp.126.com',port:465},custom:{host:'',port:465}};
 export function createMailService(path,{transport=nodemailer.createTransport}={}){
-  let busy=0;
+  let busy=0,saving=Promise.resolve();
   const read=async()=>{try{return JSON.parse(await readFile(path,'utf8'));}catch(error){if(error.code==='ENOENT')return null;throw error;}};
   const summary=c=>({enabled:c?.enabled===true,configured:Boolean(c?.password),provider:c?.provider||'qq',host:c?.host||'smtp.qq.com',port:c?.port||465,user:c?.user||'',from:c?.from||'',passwordSet:Boolean(c?.password)});
   async function status(){return summary(await read());}
-  async function save(value){
+  async function saveConfig(value){
     if(!value||Object.keys(value).some(k=>!['enabled','provider','host','port','user','from','password'].includes(k)))throw fail(400,'邮件设置无效');
     const previous=await read(),provider=Object.hasOwn(MAIL_PRESETS,value.provider)?value.provider:'custom';
     const host=provider==='custom'?String(value.host||'').trim():MAIL_PRESETS[provider].host,port=provider==='custom'?Number(value.port):465;
@@ -21,7 +22,15 @@ export function createMailService(path,{transport=nodemailer.createTransport}={}
     if(!password)throw fail(400,'请填写邮箱授权码');
     const config={enabled:value.enabled===true,provider,host,port,user,from,password};
     await mkdir(dirname(path),{recursive:true,mode:0o700});
-    const temp=path+'.partial';await writeFile(temp,JSON.stringify(config),{mode:0o600});await chmod(temp,0o600);await rename(temp,path);return summary(config);
+    const temp=path+'.'+randomUUID()+'.partial';
+    try{await writeFile(temp,JSON.stringify(config),{mode:0o600,flag:'wx'});await chmod(temp,0o600);await rename(temp,path);}
+    finally{await unlink(temp).catch(error=>{if(error.code!=='ENOENT')throw error;});}
+    return summary(config);
+  }
+  function save(value){
+    // Keep identity/password inheritance in the same queue as the atomic replacement.
+    const input=value&&typeof value==='object'?{...value}:value;
+    const next=saving.catch(()=>{}).then(()=>saveConfig(input));saving=next;return next;
   }
   async function connection(){
     const c=await read();if(!c?.enabled||!c.password)throw fail(503,'邮箱服务尚未配置');

@@ -1,4 +1,4 @@
-import { MODEL_VERSION, summarizeHistory, mergeRecentQuotes, applyEventMetadata, applyCategoryMetadata } from './model.mjs';
+import { MODEL_VERSION, SIGNAL_PROVENANCE_VERSION, summarizeHistory, mergeRecentQuotes, analyzeHistorySummary, applyEventMetadata, applyCategoryMetadata } from './model.mjs';
 
 export const DASHBOARD_VERSION = 2;
 // Keep all source items; omit fields and lower trader bids the UI never uses.
@@ -15,13 +15,24 @@ export function compactSnapshot(data) {
 }
 
 export function compactSignals(book,data,now=Date.now()) {
-  const entries={};
-  for(const [id,entry] of Object.entries(book?.entries||{})){
-    if(!data.items[id]||now-entry.at>2*86400000)continue;
-    const summary=entry.summary||(entry.points?summarizeHistory(entry.points,data.items[id],now):null);
-    if(summary)entries[id]={at:entry.at,summary:{version:3,at:entry.at,daily:summary.daily||[],recent:mergeRecentQuotes(summary.recent,data.items[id],now)}};
+  const entries={},today=Math.floor(now/86400000);
+  for(const id of new Set([...Object.keys(book?.entries||{}),...Object.keys(data.items)])){
+    const item=data.items[id],entry=book?.entries?.[id];if(!item)continue;
+    const scan=Date.parse(item.scan);
+    if(!entry&&(!Number.isFinite(item.price)||item.price<=0||item.currencyOnly||item.types?.includes('noFlea')||
+      !Number.isFinite(scan)||scan<now-36*3600000||scan>now+60000))continue;
+    const summary=entry?.summary||(entry?.points?summarizeHistory(entry.points,item,now,entry.at):{daily:[],recent:[]});
+    const at=Number.isFinite(entry?.at)?entry.at:Number.isFinite(summary.at)?summary.at:null;
+    // Expiry revokes today's qualification, not the underlying source evidence.
+    // Old wall-clock resets cannot be used as v5 observation timestamps.
+    const next={version:5,historyVersion:summary.historyVersion===5?5:0,
+      provenanceVersion:summary.provenanceVersion===SIGNAL_PROVENANCE_VERSION?SIGNAL_PROVENANCE_VERSION:0,at,
+      daily:(summary.daily||[]).filter(([date,price])=>date>=today-30&&date<today&&Number.isFinite(price)&&price>0),
+      recent:mergeRecentQuotes(summary.recent,item,now)};
+    if(!next.daily.length&&!next.recent.length)continue;
+    entries[id]={at,summary:next,state:analyzeHistorySummary(next,item,data,{maxProgress:true,includeEvents:true,intelligence:3},now).state};
   }
-  return {version:3,entries,checkedAt:book?.checkedAt||null,checked:Object.keys(entries).length,total:book?.total||0};
+  return {version:5,entries,checkedAt:book?.checkedAt||null,checked:Object.values(entries).filter(entry=>Number.isFinite(entry.at)).length,total:book?.total||0};
 }
 
 export function makeDashboard(data,book,ledger,now=Date.now()) {

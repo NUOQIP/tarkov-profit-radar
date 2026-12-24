@@ -36,7 +36,7 @@ test('dashboard ETag avoids retransmitting unchanged data and isolates markets',
   const store=memoryStore();
   for(const market of ['pve','regular'])store.entries.set(`dashboard/${market}.json`,makeDashboard(fixture(market),null,{records:[]},now));
   const first=await handleApi(new Request('http://test/api/dashboard'),store),etag=first.headers.get('etag');
-  assert.equal(first.status,200);assert.ok(etag);assert.match(first.headers.get('cache-control'),/max-age=30/);
+  assert.equal(first.status,200);assert.ok(etag);assert.equal(first.headers.get('cache-control'),'public, max-age=0, must-revalidate');
   const second=await handleApi(new Request('http://test/api/dashboard',{headers:{'If-None-Match':etag}}),store);
   assert.equal(second.status,304);assert.equal(await second.text(),'');
   const other=await handleApi(new Request('http://test/api/dashboard?market=regular',{headers:{'If-None-Match':etag}}),store);
@@ -54,6 +54,8 @@ test('the Node public-buffer adapter retains JSON, cache headers and API errors;
 
 test('many detail histories cannot evict warm market data; chart validators avoid retransmission',async t=>{
   const ready=makeDashboard(fixture(),null,{records:[]}),store=memoryStore(new Map([['dashboard/pve.json',ready]]));
+  ready.revision='warm-revision';
+  store.entries.set('market-status/pve.json',{revision:ready.revision});
   const read=store.read;let dashboardReads=0;
   store.read=async key=>{if(key==='dashboard/pve.json')dashboardReads++;return read(key);};
   await dashboard(store,'pve');assert.equal(dashboardReads,1);
@@ -72,14 +74,14 @@ test('detail charts serve stored history immediately while one background refres
     const first=await history(store,'pve',id,{waitUntil:task=>tasks.push(task)});assert.equal(first.at,old.at);assert(first.warning);
     const second=await history(store,'pve',id,{waitUntil:task=>tasks.push(task)});assert.equal(second.at,old.at);assert.equal(calls,1);
   }finally{release();await Promise.all(tasks);}
-  const fresh=await history(store,'pve',id);assert(fresh.at>old.at);assert.equal(fresh.warning,undefined);assert.equal(fresh.points[0].priceMin,100000);
+  const fresh=await history(store,'pve',id);assert(fresh.at>old.at);assert.equal(fresh.warning,undefined);assert.deepEqual(fresh.points.map(p=>p.priceMin),[80000,100000]);
 });
 test('a stored dashboard remains readable when background I/O is stalled',async()=>{
   const ready=makeDashboard({...fixture(),fetchedAt:new Date(now-3600000).toISOString()},null,{records:[]},now-3600000);
   const store=memoryStore(new Map([['dashboard/pve.json',ready]]));
   let release;const gate=new Promise(resolve=>{release=resolve;});store.update=()=>gate;
   const tasks=[];
-  try{const result=await dashboard(store,'pve',task=>tasks.push(task));assert.equal(result.preparedAt,ready.preparedAt);assert.equal(tasks.length,1);}
+  try{const result=await dashboard(store,'pve',task=>tasks.push(task));assert.equal(result.preparedAt,ready.preparedAt);assert.equal(tasks.length,2);}
   finally{release();await Promise.all(tasks);}
 });
 
@@ -105,8 +107,28 @@ test('live scans accumulate without extending the age of the cached daily histor
   data.items[id].scan=new Date(now+20*60000).toISOString();
   book=compactSignals(book,data,now+20*60000);
   assert.equal(book.entries[id].at,at);assert.equal(book.entries[id].summary.at,at);
-  assert.equal(analyzeHistorySummary(book.entries[id].summary,data.items[id],data,{},now+20*60000).short,true);
+  assert.equal(analyzeHistorySummary(book.entries[id].summary,data.items[id],data,{},now+20*60000).short,false);
   assert.equal(book.entries[id].summary.recent.filter(p=>p[0]>=now).length,2);
+  data.items[id].scan=new Date(now+30*60000).toISOString();
+  book=compactSignals(book,data,now+30*60000);
+  assert.equal(analyzeHistorySummary(book.entries[id].summary,data.items[id],data,{},now+30*60000).short,true);
+  assert.equal(book.entries[id].summary.at,at);
+});
+
+test('the fast evidence window expires before the relaxed quote limit without discarding source observations',()=>{
+  const data=fixture(),points=Array.from({length:7},(_,n)=>({priceMin:100000,offerCount:12,timestamp:now-(n+1)*86400000}));
+  let book=compactSignals({entries:{[id]:{at:now,summary:summarizeHistory(points,data.items[id],now)}}},data,now);
+  for(const minute of [15,30]){
+    data.items[id].scan=new Date(now+minute*60000).toISOString();
+    book=compactSignals(book,data,now+minute*60000);
+  }
+  assert.equal(book.entries[id].state,'confirmed');
+  const scans=book.entries[id].summary.recent.filter(p=>p[3]===1).map(p=>p[0]);
+  assert.equal(compactSignals(book,data,now+61*60000).entries[id].state,'confirmed');
+  const expired=compactSignals(book,data,now+90*60000+1);
+  assert.notEqual(expired.entries[id].state,'confirmed');
+  assert.deepEqual(expired.entries[id].summary.recent.filter(p=>p[3]===1).map(p=>p[0]),scans);
+  assert.equal(expired.entries[id].summary.confirmationResetAt??null,book.entries[id].summary.confirmationResetAt??null);
 });
 test('history scanning refreshes old known items as well as discovering new ones',async t=>{
   t.mock.method(Date,'now',()=>now);
@@ -119,7 +141,36 @@ test('history scanning refreshes old known items as well as discovering new ones
   const store=memoryStore(new Map([['signals/pve.json',book]])),requested=[];
   t.mock.method(globalThis,'fetch',async url=>{requested.push(String(url).split('/').at(-1));return {ok:true,json:async()=>({data:points})};});
   const result=await scanSignals(store,data,2);
-  assert.deepEqual(requested.sort(),[oldId,newId]);assert.equal(result.entries[oldId].at,now);assert.equal(result.checked,2);
+  assert.deepEqual(requested.sort(),[oldId,newId]);assert.equal(result.entries[oldId].at,now);
+  assert.deepEqual(Object.keys(result.entries).sort(),[oldId,newId]);
+});
+
+test('cached raw-history migration preserves its original fetch time and avoids a network request',async t=>{
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async()=>assert.fail('Cached raw history should migrate locally'));
+  const data=fixture(),at=now-20*3600000;
+  const points=Array.from({length:7},(_,n)=>({priceMin:100000,offerCount:12,timestamp:now-(n+1)*86400000}));
+  const summary=summarizeHistory(points,data.items[id],now,at);
+  summary.version=4;delete summary.historyVersion;
+  const store=memoryStore(new Map([
+    ['signals/pve.json',{entries:{[id]:{at,summary}}}],
+    [`history/pve/${id}.json`,{at,market:'pve',id,points}]
+  ]));
+  const patch=await scanSignals(store,data,1),entry=patch.entries[id];
+  assert.equal(entry.at,at);assert.equal(entry.summary.at,at);assert.equal(entry.summary.historyVersion,5);
+  assert.deepEqual(entry.summary.daily,summary.daily);
+});
+
+test('an empty history response produces no replacement for existing real evidence',async t=>{
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async()=>Response.json({data:[]}));
+  const data=fixture(),at=now-18*3600000;
+  const points=Array.from({length:7},(_,n)=>({priceMin:100000,offerCount:12,timestamp:now-(n+1)*86400000}));
+  const summary=summarizeHistory(points,data.items[id],now,at),book={entries:{[id]:{at,summary}}};
+  const store=memoryStore(new Map([['signals/pve.json',book]]));
+  const patch=await scanSignals(store,data,1);
+  assert.equal(patch.entries[id],undefined);
+  assert.deepEqual(store.entries.get('signals/pve.json'),book);
 });
 test('a weekly rise gets refreshed even with a negative 48h change, while failed fetches back off',async t=>{
   t.mock.method(Date,'now',()=>now);
@@ -144,7 +195,7 @@ test('an upstream history failure with an expired fallback leaves neutral eviden
   const data=fixture(),store=memoryStore(new Map([[`history/pve/${id}.json`,{at:now-3*86400000,points:[]}]]));
   t.mock.method(globalThis,'fetch',async()=>{throw new Error('offline');});
   const signals=await scanSignals(store,data,1);
-  assert.deepEqual(signals.entries,{});assert.equal(signals.checked,0);
+  assert.deepEqual(signals.entries,{});assert.equal(Object.keys(signals.entries).length,0);
 });
 
 

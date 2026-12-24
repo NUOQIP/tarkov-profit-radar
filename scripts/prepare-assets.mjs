@@ -8,4 +8,5 @@ for(const [source,target] of [['app/style.css','radar.css'],['app/app.js','radar
 for(const file of ['media.mjs','community.css','account-sync.mjs','accounts.css','dashboard-client.mjs','row-cache.mjs','terminal.css','archive.css','archive-crafts.css','archive-details.css','ui-motion.mjs'])copyFileSync(new URL('../app/'+file,import.meta.url),new URL('../public/'+file,import.meta.url));
 copyFileSync(new URL('../app/comments-ui.mjs',import.meta.url),new URL('../public/comments-ui.js',import.meta.url));
 copyFileSync(new URL('../app/accounts-ui.mjs',import.meta.url),new URL('../public/accounts-ui.js',import.meta.url));
+for(const file of ['item-search.mjs','pinyin-pro.mjs'])copyFileSync(new URL('../app/'+file,import.meta.url),new URL('../public/'+file,import.meta.url));
 await import('./run-framework.mjs');

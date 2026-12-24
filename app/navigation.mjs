@@ -1,4 +1,12 @@
 export const PAGES = ['items','run','flips','crafts'];
+export const VISIBLE_PAGES = PAGES;
+export const RUN_VIEW_REVISION = 1;
+export const normalizeFlipSource=value=>['direct','barter'].includes(value)?value:'all';
+export const normalizeFlipSort=value=>value==='roi'?'roi':'profit';
+export const normalizeHideLowOffers=value=>value!==false;
+export function normalizeRunDisplay(value={}){
+  return {quicklookView:value.quicklookViewRevision===RUN_VIEW_REVISION&&value.quicklookView==='cloud'?'cloud':'list',quicklookViewRevision:RUN_VIEW_REVISION};
+}
 export const moduleForPage = page => page === 'items' || page === 'run' ? 'loot' : page;
 export const supportsSurgeFilter = page => page === 'items';
 export const QUICKLOOK_PRESETS=Object.freeze({keys:{types:['keys']},mods:{types:['mods']},ammo:{types:['ammoBox']}});
@@ -7,7 +15,7 @@ export const toggleRunPreset=(view,key)=>Object.hasOwn(QUICKLOOK_PRESETS,key)?{.
 
 export function resolvePage(requested, saved, market) {
   const page = requested || saved.page;
-  if (PAGES.includes(page)) return page;
+  if (VISIBLE_PAGES.includes(page)) return page;
   if (page === 'loot' && saved.workspaceViews?.[market]?.loot?.lootScope === 'scavenging') return 'run';
   return 'items';
 }
@@ -26,6 +34,6 @@ export function migrateWorkspaceViews(saved, market) {
   return Object.fromEntries(PAGES.map(page => {
     const {lootScope,quicklookRange,...view} = raw[page] || {};
     const retiredFilter=(!supportsSurgeFilter(page)&&view.filter==='short')||(page==='run'&&view.filter==='favorites');
-    return [page,{...view,...(retiredFilter?{filter:'all'}:{}),criteria:{...view.criteria,...(page === 'run' ? {minSlot:0} : {})}}];
+    return [page,{...view,hideLowOffers:normalizeHideLowOffers(view.hideLowOffers),...(retiredFilter?{filter:'all'}:{}),criteria:{...view.criteria,...(page === 'run' ? {minSlot:0} : {})}}];
   }));
 }

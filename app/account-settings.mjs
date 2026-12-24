@@ -1,5 +1,5 @@
 import {MARKETS,CATEGORIES,normalizeProfile,migrateScavengingCategories,SCAVENGING_SELECTION_VERSION} from './model.mjs';
-import {migrateWorkspaceViews} from './navigation.mjs';
+import {migrateWorkspaceViews,normalizeRunDisplay,normalizeFlipSource,normalizeFlipSort,normalizeHideLowOffers} from './navigation.mjs';
 
 const object=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:{};
 const ids=value=>[...new Set((Array.isArray(value)?value:[]).filter(x=>typeof x==='string'&&/^[a-f0-9]{24}$/.test(x)))].slice(0,10000);
@@ -8,7 +8,8 @@ function view(value){
   const v=object(value),c=object(v.criteria),number=x=>Number.isFinite(Number(x))?Math.min(1e10,Math.max(0,Number(x))):0;
   return {category:Object.hasOwn(CATEGORIES,v.category)?v.category:'all',filter:['short','favorites'].includes(v.filter)?v.filter:'all',search:'',
     includeEvents:v.includeEvents===true,ignoreFleaLevel:v.ignoreFleaLevel!==false,
-    quicklookView:v.quicklookView==='list'?'list':'cloud',station:typeof v.station==='string'&&/^[a-z0-9-]{1,64}$/i.test(v.station)?v.station:'all',
+    ...normalizeRunDisplay(v),flipSource:normalizeFlipSource(v.flipSource),flipSort:normalizeFlipSort(v.flipSort),hideLowOffers:normalizeHideLowOffers(v.hideLowOffers),
+    station:typeof v.station==='string'&&/^[a-z0-9-]{1,64}$/i.test(v.station)?v.station:'all',
     quicklookTypes:migrateScavengingCategories(v.quicklookTypes,v.quicklookTypesRevision),quicklookTypesRevision:SCAVENGING_SELECTION_VERSION,
     criteria:{minSlot:number(c.minSlot),minProfit:number(c.minProfit),budget:number(c.budget),maxHours:number(c.maxHours),onlyExecutable:c.onlyExecutable===true}};
 }

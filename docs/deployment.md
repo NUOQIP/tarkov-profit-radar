@@ -1,45 +1,42 @@
-# 部署与公测
+# 部署与回退
 
-## 当前入口
+## 选择运行方式
 
-公开站点：<https://101.33.32.33/>
+| 用途 | 启动方式 | 监听端口 | 数据目录 |
+| --- | --- | --- | --- |
+| 玩家自用 | [Windows 安装包](https://github.com/NUOQIP/tarkov-profit-radar/releases/latest) | 8787，冲突时 8788 | `%LOCALAPPDATA%\LootRadar\data` |
+| 开发 | Node.js 24 下运行 `npm ci` 和 `npm run local` | 默认 8787 | `DATA_DIR` 或项目的 `.cache/v2` |
+| 独立站点 | 单独的程序目录中运行 `Launcher.exe --host --background` | 固定 18787 | `%LOCALAPPDATA%\LootRadarHost\data` |
 
-网站已公开，代码仓库权限与网站权限分开管理。本机与云端各有自己的数据缓存，不自动同步。QQBOT 暂缓，当前没有机器人配置或群消息发送。
+三者默认只监听 127.0.0.1。请勿让两个进程共用同一数据目录。安装版与站点各有自己的托盘图标，退出时分别用 `Launcher.exe --stop` 和 `Launcher.exe --host --stop`。开发前台按 Ctrl+C 关闭。Windows 玩家版默认不开机启动，安装时可选登录后在后台运行。
 
-## 本机服务
+## 行情与存储
 
-1. 安装 Node.js 24 或更新版本，并在项目目录运行 `npm ci` 安装依赖。
-2. 在项目目录运行 `node scripts/start-local.mjs`，或双击桌面“塔科夫赚钱监控 · 启服”。
-3. 浏览器打开 `http://127.0.0.1:8787/`。首次采集可能稍慢，后续使用缓存。
-4. 保持电脑开机联网。浏览器可以关闭，睡眠、关机和断网会中断本机服务。
+安装版在新目录首次启动时读取包内公开快照。快照保留原采集时间，不追加到真实行情历史，也不计作涨价确认。已有行情优先。联网后服务自己采集，默认每个市场在一轮结束 60 秒后再采集，失败时退避。前台每 30 秒检查更新。上游报价时间和本站获取时间不同。
 
-启动器读取 `.env`，可配置 `PORT=8787`、`HOST=127.0.0.1`、`DATA_DIR`。默认仅监听本机；不要把 `.cache`、日志、环境变量或整个项目目录作为静态目录暴露。
+- 访问 `/api/health` 检查进程。检查三个市场的 `/api/market-status?market=pve`、`regular`、`pvp-season`，核对 `sourceFetchedAt`、警告和实际行情。只看进程存活无法判断报价是否新鲜。
+- 默认使用访客模式。账号和评论分别使用 `community/accounts.sqlite`、`community/comments.sqlite`。注册和找回密码需要[配置发信邮箱](accounts.md)。管理配置在 `admin/`。保留历史的范围见[采集与留存](collection.md)。
+- 升级前先退出所属服务，私下备份整个数据目录，保留原版本。在线备份 SQLite 时使用备份接口。不要打包或公开运行目录。媒体缓存可重新下载。
+- 升级或卸载保留数据。回退时先停服务，切回上一版本。数据结构不兼容时先保留现状，再用该版本的完整备份恢复。旧站、自建站和本机开发库互不导入。
 
-日志位于 `.cache/logs/`。健康检查 `/api/health` 只表示服务存活；行情是否更新看界面获取时间或 `/api/dashboard` 的 `snapshot.fetchedAt`。备份 `.cache/v2/ledger/`、账号与评论数据库、管理配置；数据库需使用在线备份接口，详见 [账号与邮箱](accounts.md)。
+## 用固定域名提供服务
 
-前台运行 `npm run local` 时可用 Ctrl+C 停止。后台启动的进程号记录在 `.cache/server.pid`，停止前应核对该进程命令行确为本项目 `app/server.mjs`，再停止进程。暂未设置开机自启。
+使用独立的发布目录和站点数据目录。电脑需联网、保持唤醒并登录运行站点的 Windows 账号。把站点启动快捷方式加入该账号的启动目录。此方式依赖本机上行带宽，采集与访问共享主机资源。请跟踪请求延迟、带宽、磁盘和采集失败率。
 
-## 公网入口
+1. 从核验过的安装目录或构建目录复制 `RELEASE.json` 和清单所列的文件到独立版本目录。不要复制卸载程序、用户数据库或配置。
+2. 在 `%LOCALAPPDATA%\LootRadarHost\tunnel-host.txt` 写入一个受控域名，只写主机名。启动 `Launcher.exe --host --background`。等效的源码设置是 `HOST=127.0.0.1` 和 `RADAR_TUNNEL_HOST`。普通玩家启动不读取站点配置。
+3. 参考 [Cloudflare Tunnel 官方说明](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/) 为该域名创建固定隧道。仅将指定主机路由到 `http://127.0.0.1:18787`，其他主机返回 404。保留原始 Host。不要公开本机监听端口。隧道凭据单独保管，连接程序需要独立自启。
+4. 先核对域名、保存原解析、验证隧道连接，再切换该子域名。通过公网核对 HTTPS、三市场、访客会话、图片和客户端资源。若异常，恢复原解析并保留新库，待核查后重试。切回旧站之前先确认旧站可用。
+5. 域名入口只接受来自本机隧道的有效访客地址与 HTTPS 信息。普通 HTTP 浏览请求重定向到 HTTPS。公网关闭管理端，在本机访问 `http://127.0.0.1:18787/admin/`。普通请求和图片按访客分别限速。此模式不要与 Nginx 的 `TRUST_PROXY=loopback` 混用。
 
-当前选定 **腾讯云香港轻量服务器**，先按月试用。部署包、安装、备份和上线步骤见 [腾讯云香港部署](tencent-cloud.md)。独立服务器使网站不依赖玩家电脑开机。
+[腾讯云部署](tencent-cloud.md)保留作既有 Linux 实例的维护参考。框架预览另用 `npm run build`，使用独立存储。仓库发布不会自动切换域名。
 
-如继续采用本机托管，可以使用固定域名加 Cloudflare Tunnel，将 HTTPS 域名路由到 `http://127.0.0.1:8787`；不需要直接开放本机服务端口。
+## 构建 Windows 离线包
 
-根据 [Cloudflare 官方部署文档](https://developers.cloudflare.com/tunnel/get-started/)，发布应用需要 Cloudflare 账号和域名。尚未准备这些条件时，继续使用现有云端公开网址。
+使用 Windows x64、.NET Framework 的 C# 编译器、[官方 Node.js 24.24.0 win-x64 压缩包](https://nodejs.org/dist/v24.24.0/)和 [Inno Setup](https://jrsoftware.org/isinfo.php) 7.1.1 x64。先校验上游文件并解压 Node.js，保留其 LICENSE。执行 `npm ci` 后运行下列命令，按本机位置调整路径和日期。
 
-[Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) 只适合临时联调：地址会变，没有可用性保证，最多200个进行中的请求。它没有在本项目中被当作正式公测入口启用。
+```powershell
+node scripts/package-windows.mjs 2026.12.24 "D:\build\node-v24.24.0-win-x64" "D:\build\inno\ISCC.exe"
+```
 
-## 容量与运维
-
-- 玩家读取共享看板缓存；采集不随访客人数成倍增加，刷新租约合并重复请求。
-- 看板支持短时 HTTP 缓存、ETag；本机启用 gzip 和压缩结果复用。
-- 每个来源地址每分钟最多300次请求。腾讯云部署通过本机 Nginx 覆写真实来源地址，并启用 `TRUST_PROXY=loopback`，让不同访客独立计数；默认本机运行不信任转发头。不要对未知代理直接启用该选项。
-- API 不接入游戏账号、付款或自动交易。玩家账号用于评论和条件同步，写入需验证身份；历史接口只接受固定格式物品 ID。
-- 当前仅完成本机并发抽测，未承诺可承载的在线人数。公测关注响应时间、CPU、内存、上行流量和采集失败率，再决定扩容。
-- 用户增长后可迁移到常在线服务器，保持 Node 服务与数据目录即可；云端托管版继续使用 R2。
-
-## 云端构建
-
-运行 `npm ci`、`npm run build`，使用原有 Sites 项目身份发布。`.openai/hosting.json` 不应换成新站点 ID。
-
-访问时可以触发后台刷新，返回已有快照。无访问期间的独立计划目前处于停用状态；需要全时采集时再启用实际调度，不把浏览器轮询当成后台任务。
+构建时需联网。脚本验证运行时摘要，构建客户端，按清单收录服务与许可证，在临时空目录采集三个市场，编译启动器并生成 `outputs/*.exe` 和同名 `.sha256`。安装目录中的 `RELEASE.json` 记录文件摘要、市场和快照时间。更新运行时须同步验证并更新摘要。发布前检查安装、断网首启、联网接续、退出和卸载后的数据保留。

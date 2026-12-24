@@ -10,7 +10,7 @@ export async function buildClient(root=resolve(dirname(fileURLToPath(import.meta
     '/quicklook.js':'quicklook.mjs','/navigation.mjs':'navigation.mjs','/loot-priority.mjs':'loot-priority.mjs',
     '/dashboard-client.mjs':'dashboard-client.mjs','/row-cache.mjs':'row-cache.mjs'};
   const result=await build({entryPoints:[join(root,'app/app.js')],bundle:true,minify:true,write:false,
-    format:'esm',platform:'browser',target:['es2022'],charset:'utf8',legalComments:'none',
+    format:'esm',platform:'browser',target:['es2022'],charset:'utf8',legalComments:'eof',
     plugins:[{name:'radar-browser-paths',setup(builder){
       builder.onResolve({filter:/^\//},args=>aliases[args.path]?{path:join(root,'app',aliases[args.path])}:null);
     }}]});

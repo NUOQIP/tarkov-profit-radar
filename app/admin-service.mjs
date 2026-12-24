@@ -4,24 +4,12 @@ import { itemRarity } from './loot-priority.mjs';
 import { dashboard } from './data-service.mjs';
 import { readSptStatus } from './spt-upstream.mjs';
 import { readItemOverrides,saveItemOverride,applyItemOverrides } from './item-overrides.mjs';
-import { verifyPassword,secretToken,secretDigest } from './admin-auth.mjs';
+import { verifyPassword,passwordCredential,savePasswordCredential,secretToken,secretDigest } from './admin-auth.mjs';
+import {readJsonBody as bodyJSON} from './http-body.mjs';
 
 const SESSION_MS=8*3600000,COOKIE='radar-admin',loopback=ip=>['127.0.0.1','::1','::ffff:127.0.0.1'].includes(ip);
 const fail=(status,message)=>Object.assign(new Error(message),{status});
 const json=(value,status=200,extra={})=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...extra}});
-function bodyJSON(req){
-  if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw fail(415,'请使用 JSON 请求');
-  if(Number(req.headers['content-length']||0)>4096)throw fail(413,'请求过大');
-  return new Promise((resolve,reject)=>{
-    let size=0,chunks=[];
-    const done=(error,value)=>{clearTimeout(timer);req.off('data',onData);req.off('end',onEnd);req.off('error',onError);if(error){req.resume();reject(error);}else resolve(value);};
-    const onData=chunk=>{size+=chunk.length;if(size>4096)done(fail(413,'请求过大'));else chunks.push(chunk);};
-    const onEnd=()=>{try{const value=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!value||typeof value!=='object'||Array.isArray(value))throw new Error();done(null,value);}catch{done(fail(400,'请求格式错误'));}};
-    const onError=()=>done(fail(400,'请求中断'));
-    const timer=setTimeout(()=>done(fail(408,'请求超时')),5000);timer.unref();
-    req.on('data',onData);req.on('end',onEnd);req.on('error',onError);
-  });
-}
 function accessContext(req,{ip,secure},configuredOrigin){
   const origin=new URL(`${secure?'https:':'http:'}//${req.headers.host}`).origin;
   const hostname=new URL(origin).hostname;
@@ -39,7 +27,7 @@ export function createAdminHandler(store,{credentialFile,origin,readCredential,c
     if(!url.pathname.startsWith('/admin/api/'))return null;
     try{
       const transport=accessContext(req,context,origin),now=Date.now();
-      const credential=await credentials(),stamp=credential?secretDigest(JSON.stringify(credential)):null;
+      let credential=await credentials(),stamp=credential?secretDigest(JSON.stringify(credential)):null;
       const raw=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);
       const key=/^[A-Za-z0-9_-]{43}$/.test(raw||'')?secretDigest(raw):null;
       let session=key?sessions.get(key):null;
@@ -55,6 +43,17 @@ export function createAdminHandler(store,{credentialFile,origin,readCredential,c
         attempt.count++;attempts.set(context.ip,attempt);globalAttempts.count++;
         const body=await bodyJSON(req);
         if(!await verifyPassword(body.password,credential))return json({error:'密码不正确'},401);
+        if(credential.version===1&&credentialFile&&!readCredential){
+          const upgraded=await passwordCredential(body.password);
+          let saved=false;
+          try{saved=await savePasswordCredential(credentialFile,upgraded,{expected:credential});}
+          catch{console.warn('管理员密码摘要升级暂未完成');}
+          if(saved){credential=upgraded;stamp=secretDigest(JSON.stringify(credential));}
+        }
+        // Do not issue a session for a password reset while scrypt was running.
+        const current=await credentials();
+        if(!current||secretDigest(JSON.stringify(current))!==stamp)return json({error:'密码已更新，请重新登录'},401);
+        body.password='';
         attempts.delete(context.ip);
         for(const [k,v] of sessions)if(v.expires<=now)sessions.delete(k);
         while(sessions.size>=50)sessions.delete(sessions.keys().next().value);

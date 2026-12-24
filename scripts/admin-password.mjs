@@ -1,6 +1,6 @@
-import { mkdir,writeFile,rename } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { dirname,resolve } from 'node:path';
-import { passwordCredential } from '../app/admin-auth.mjs';
+import { passwordCredential,savePasswordCredential } from '../app/admin-auth.mjs';
 
 // Read the new password from stdin; never put it in shell arguments or source.
 const destination=resolve(process.argv[2]||'.cache/v2/admin/credentials.json');
@@ -9,7 +9,5 @@ for await(const chunk of process.stdin){password+=chunk;if(Buffer.byteLength(pas
 password=password.replace(/\r?\n$/,'');
 const credential=await passwordCredential(password);
 await mkdir(dirname(destination),{recursive:true,mode:0o700});
-const temporary=destination+'.'+crypto.randomUUID()+'.tmp';
-await writeFile(temporary,JSON.stringify(credential),{mode:0o600});
-await rename(temporary,destination);
+await savePasswordCredential(destination,credential);
 console.log('Administrator password saved. Existing sessions will expire.');

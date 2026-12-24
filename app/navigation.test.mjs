@@ -75,3 +75,39 @@ test('local reload, account sync and market switching preserve the base selectio
   assert.deepEqual(synced.workspaceViews.regular.run.quicklookTypes,['mods']);
   assert.equal(synced.workspaceViews.pve.run.quicklookPreset,undefined);
 });
+
+test('legacy flip preferences enable the low-offer filter without changing other selections',()=>{
+  const saved={workspaceViews:{pve:{flips:{filter:'favorites',flipSource:'barter',flipSort:'roi',criteria:{budget:150000}}}}};
+  for(const source of [saved,normalizeAccountSettings(saved)]){
+    const flips=migrateWorkspaceViews(source,'pve').flips;
+    assert.equal(flips.hideLowOffers,true);
+    assert.equal(flips.filter,'favorites');assert.equal(flips.flipSource,'barter');assert.equal(flips.flipSort,'roi');
+    assert.equal(flips.criteria.budget,150000);
+  }
+  const migrated=migrateWorkspaceViews(saved,'pve');
+  assert.deepEqual(migrateWorkspaceViews({workspaceViews:{pve:migrated}},'pve'),migrated);
+});
+
+test('an explicit low-offer opt-out survives backup, account round trips and separate markets',()=>{
+  const saved={workspaceViews:{pve:{flips:{hideLowOffers:false,flipSource:'direct',flipSort:'roi'}},regular:{flips:{hideLowOffers:true}},'pvp-season':{flips:{}}}};
+  const original=structuredClone(saved),backup=JSON.parse(JSON.stringify(saved));
+  const local=Object.fromEntries(['pve','regular','pvp-season'].map(market=>[market,migrateWorkspaceViews(backup,market)]));
+  const account=normalizeAccountSettings({workspaceViews:local}),restored=normalizeAccountSettings(JSON.parse(JSON.stringify(account)));
+  for(const source of [{workspaceViews:local},account,restored]){
+    assert.equal(migrateWorkspaceViews(source,'pve').flips.hideLowOffers,false);
+    assert.equal(migrateWorkspaceViews(source,'regular').flips.hideLowOffers,true);
+    assert.equal(migrateWorkspaceViews(source,'pvp-season').flips.hideLowOffers,true);
+  }
+  assert.equal(restored.workspaceViews.pve.flips.flipSource,'direct');assert.equal(restored.workspaceViews.pve.flips.flipSort,'roi');
+  assert.deepEqual(saved,original);
+});
+
+test('only a boolean false disables the low-offer preference in local and account restore',()=>{
+  for(const hideLowOffers of [undefined,null,0,'','false',true,false]){
+    const input={workspaceViews:{pve:{flips:{hideLowOffers,unrecognized:true}}}};
+    assert.equal(migrateWorkspaceViews(input,'pve').flips.hideLowOffers,hideLowOffers!==false);
+    const account=normalizeAccountSettings(input);
+    assert.equal(account.workspaceViews.pve.flips.hideLowOffers,hideLowOffers!==false);
+    assert.equal(account.workspaceViews.pve.flips.unrecognized,undefined);
+  }
+});

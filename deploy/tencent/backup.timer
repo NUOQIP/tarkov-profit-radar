@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Tarkov Radar profit-history backup
+Description=Daily Tarkov Radar data backup
 
 [Timer]
 OnCalendar=*-*-* 01:15:00 UTC

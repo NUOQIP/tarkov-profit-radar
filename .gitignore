@@ -20,6 +20,7 @@ next-env.d.ts
 npm-debug.log*
 coverage/
 outputs/
+/backups/
 /public/radar.css
 /public/radar.js
 /public/engine.js
@@ -38,6 +39,8 @@ outputs/
 /public/client/
 /public/dashboard-client.mjs
 /public/row-cache.mjs
+/public/item-search.mjs
+/public/pinyin-pro.mjs
 /public/terminal.css
 /public/ui-motion.mjs
 /public/archive.css

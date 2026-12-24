@@ -11,6 +11,12 @@ const item = (id, patch = {}) => ({
   buy: [], sell: [{ trader: 't', priceRUB: 30000 }], ...patch
 });
 const dataset = (items, patch = {}) => ({ market:'pve', flea, items:Object.fromEntries(items.map(i=>[i.id,i])), traders:{t:{id:'t',name:'prapor'}}, stations:{s:{id:'s',name:'工作台'}}, barters:[], crafts:[], ...patch });
+// Supply explicit real snapshot scans for cases exercising the fast confirmation path.
+function withLiveScans(points,i,data,options={},at=now) {
+  const summary=summarizeHistory(points,i,at),scan=Date.parse(i.scan);
+  summary.recent=mergeRecentQuotes([...summary.recent,...[30,15,0].map(minutes=>[scan-minutes*60000,i.price,i.offers,1])],i,at);
+  return analyzeHistorySummary(summary,i,data,options,at);
+}
 test('fee uses supplied market parameters, count and explicit intelligence setting',()=>{
   assert.equal(fleaFee(100000,100000,flea),10000);
   assert.equal(fleaFee(100000,100000,flea,0,0,60),600000);
@@ -380,7 +386,7 @@ test('high price and single repeated timestamp cannot independently trigger shor
   points.push({priceMin:100000,timestamp:now-86400000,offerCount:10});
   const one={priceMin:160000,timestamp:now-600000,offerCount:10};
   assert.equal(analyzeHistory([...points,one,one],i,data,{},now).short,false);
-  const confirmed=analyzeHistory([...points,one,{...one,timestamp:now-1800000}],i,data,{},now);
+  const confirmed=withLiveScans(points,i,data);
   assert.equal(confirmed.short,true);assert.equal(confirmed.long,false);
   assert.equal(analyzeHistory([...points,one,{...one,timestamp:now-1800000}],{...i,offers:1},data,{},now).short,false);
 });
@@ -396,15 +402,17 @@ test('a rising sale price never makes loss-making flips or crafts a short opport
   const data=dataset([output,material],{crafts:[{id:'c',station:'s',duration:3600,productItem:{item:'output',count:1},requiredItems:[{item:'material',count:1}]}]});
   const points=Array.from({length:7},(_,n)=>({priceMin:100000,timestamp:now-(n+1.5)*86400000,offerCount:10}));
   points.push({priceMin:160000,timestamp:now-1800000,offerCount:10});
-  const trend=analyzeHistory(points,output,data,{},now);assert.equal(trend.short,true);
-  const losing=[...collectFlips(data,{includeLosses:true},now),...collectCrafts(data,{includeLosses:true},now)];
-  assert.equal(losing.length,2);assert.ok(losing.every(r=>r.profit<0&&!isShortOpportunity(r,trend)));
-  const loot=collectLoot(data,{},now).find(r=>r.item.id==='output');assert.equal(isShortOpportunity(loot,trend),true);
+  const trend=withLiveScans(points,output,data);assert.equal(trend.short,true);
+  const profile=normalizeProfile({playerLevel:79});
+  const losing=[...collectFlips(data,{...profile,includeLosses:true},now),...collectCrafts(data,{...profile,includeLosses:true},now)];
+  assert.equal(losing.length,2);assert.ok(losing.every(r=>r.profit<0&&!isShortOpportunity(r,trend,now)));
+  const loot=collectLoot(data,{},now).find(r=>r.item.id==='output');assert.equal(isShortOpportunity(loot,trend,now),true);
   output.buy[0].priceRUB=40000;
-  const [winning]=collectFlips(data,{},now);assert.equal(isShortOpportunity(winning,trend),true);
-  assert.equal(isShortOpportunity({...winning,profit:0},trend),false);
-  assert.equal(isShortOpportunity({...winning,profit:null},trend),false);
-  assert.equal(isShortOpportunity({...winning,status:'报价延迟'},trend),false);
+  const [winning]=collectFlips(data,profile,now);assert.equal(isShortOpportunity(winning,trend,now),true);
+  assert.equal(isShortOpportunity({...winning,profit:0},trend,now),false);
+  assert.equal(isShortOpportunity({...winning,profit:null},trend,now),false);
+  assert.equal(isShortOpportunity({...winning,status:'报价过期'},trend,now),false);
+  assert.equal(isShortOpportunity({...winning,status:'报价延迟',recipe:[{flea:true,status:'报价延迟'}]},trend,now),false);
 });
 
 test('event switch preserves database records and never enables currencies',()=>{
@@ -428,8 +436,8 @@ test('verified LL and quest unlocks are required before cheaper trader material 
   const task='0123456789abcdef01234567';
   const i=item('m',{buy:[{trader:'t',priceRUB:20000,currency:'RUB',minTraderLevel:2,taskUnlock:task}]});
   const data=dataset([i]);
-  assert.equal(procurement(i,data,{traderLevels:{t:4}},now).cost,100000);
-  assert.equal(procurement(i,data,{traderLevels:{t:2},completedTasks:[task]},now).cost,20000);
+  assert.equal(procurement(i,data,{playerLevel:79,traderLevels:{t:4}},now).cost,100000);
+  assert.equal(procurement(i,data,{playerLevel:79,traderLevels:{t:2},completedTasks:[task]},now).cost,20000);
 });
 
 test('owned materials use sale opportunity cost, never zero',()=>{
@@ -471,19 +479,19 @@ test('a seven-day rise remains red after a plateau and does not require thirty d
   const i=item('junk',{price:15000,average:15000,basePrice:10000,sell:[]}),data=dataset([i]);
   const points=Array.from({length:7},(_,n)=>({priceMin:n<3?15000:10000,timestamp:now-(n+1.5)*86400000,offerCount:10}));
   points.push({priceMin:15000,timestamp:now-86400000,offerCount:10},{priceMin:15000,timestamp:now-3600000,offerCount:10});
-  const s=analyzeHistory(points,i,data,{},now);
+  const s=withLiveScans(points,i,data);
   assert.equal(s.short,true);assert.equal(s.change7,.5);assert.equal(s.change24,0);assert.equal(s.long,false);
   assert.equal(analyzeHistory(points.map(p=>({...p,priceMin:15000})),i,data,{},now).short,false);
   assert.equal(analyzeHistory(points,{...i,scan:new Date(now-2*3600000).toISOString()},data,{},now).short,false);
 });
 
-test('quicklook defaults include four loot types while ammo boxes and posters remain selectable',()=>{
+test('quicklook defaults include three loot types while ammo boxes and posters remain selectable',()=>{
   const objects=[item('mod',{category:'mods'}),item('food',{category:'food'}),item('barter',{category:'barter'}),
     item('intel',{category:'barter'}),item('intel-other',{category:'other',name:'情报文件夹'}),
     item('poster',{category:'other',name:'情报海报',types:['poster']}),item('medical',{category:'medical'}),
     item('ammo-box',{category:'ammo',types:['ammoBox']}),item('ammo',{category:'ammo',types:['ammo']}),item('document',{category:'other',name:'普通文件'}),item('key',{category:'keys'}),item('gun',{category:'weapon'}),item('cash',{currencyOnly:true})];
   const rows=collectLoot(dataset(objects),{},now);
-  assert.deepEqual(rows.filter(r=>isScavengingItem(r.item)).map(r=>r.id).sort(),['barter','food','intel','intel-other','medical']);
+  assert.deepEqual(rows.filter(r=>isScavengingItem(r.item)).map(r=>r.id).sort(),['barter','food','intel','intel-other']);
   for(const id of ['mod','poster','medical','key','gun'])assert.equal(rows.some(r=>r.id===id),true);
   assert.equal(isScavengingItem({category:'barter',isPreset:true}),false);
   assert.equal(isScavengingItem({category:'weapon',isPreset:true,default:true},['weapon']),true);
@@ -522,6 +530,7 @@ test('default-category migration removes ammo boxes and posters once while prese
   for(const selected of [[],['ammoBox'],['poster'],['keys'],['medical','ammoBox'],['medical','poster']])assert.deepEqual(migrateScavengingCategories(selected,1),selected);
   assert.deepEqual(migrateScavengingCategories(oldFive,1),oldFive);
   assert.deepEqual(migrateScavengingCategories(oldSix,2),oldSix);
+  assert.deepEqual(migrateScavengingCategories(['barter','food','intelligence','medical'],3),DEFAULT_SCAVENGING_CATEGORIES);
   assert.deepEqual(migrateScavengingCategories(posterDefault,SCAVENGING_SELECTION_VERSION),posterDefault);
   assert.deepEqual(migrateScavengingCategories(oldSix,SCAVENGING_SELECTION_VERSION),oldSix);
 });
@@ -595,18 +604,20 @@ test('a 24h spike is found even when the earlier weekly market was more expensiv
   const points=historyWeek(200000);
   for(let hours=6;hours<=30;hours+=2)points.push({priceMin:100000,timestamp:now-hours*3600000,offerCount:12});
   points.push({priceMin:150000,timestamp:now-3600000,offerCount:12});
-  const s=analyzeHistory(points,i,data,{},now);
+  const s=withLiveScans(points,i,data);
   assert.equal(s.short,true);assert.equal(s.riseWindow,'24h');assert.equal(s.riseBaseline,100000);assert.ok(s.extraNet>0);
   assert.ok(s.change7<0);
 });
 test('one new elevated scan is visible as a lead but only independent scans confirm it',()=>{
   const i=item('new-rise',{price:125000,average:110000}),data=dataset([i]),points=historyWeek(100000);
   const s=analyzeHistory(points,i,data,{},now),[row]=collectLoot(data,{},now);
-  assert.equal(s.short,false);assert.equal(s.watch,true);assert.equal(isPriceOpportunity(row,s),true);assert.equal(isShortOpportunity(row,s),false);
+  assert.equal(s.short,false);assert.equal(s.watch,true);assert.equal(isPriceOpportunity(row,s,now),false);assert.equal(isShortOpportunity(row,s,now),false);
   assert.equal(s.extraNet,125000-fleaFee(100000,125000,flea)-90000);
   const summary=summarizeHistory(points,i,now);
   for(let n=0;n<10;n++)summary.recent=mergeRecentQuotes(summary.recent,i,now+n*60000);
   assert.equal(analyzeHistorySummary(summary,i,data,{},now+10*60000).short,false);
+  const middle={...i,scan:new Date(now+5*60000).toISOString()};
+  summary.recent=mergeRecentQuotes(summary.recent,middle,now+5*60000);
   const later={...i,scan:new Date(now+20*60000).toISOString()};
   assert.equal(analyzeHistorySummary(summary,later,data,{},now+20*60000).short,true);
 });
@@ -635,22 +646,25 @@ test('24h rises must clear a volatile upper range; weekly signals remain indepen
   const weekly=item('weekly',{price:125000});
   assert.equal(analyzeHistory(historyWeek(100000),weekly,dataset([weekly]),{},now).riseWindow,'7d');
 });
-test('low offers and delayed quotes remain unconfirmed, and expired quotes are not opportunities',()=>{
+test('low offers and expired quotes remain unconfirmed; two usable delayed observations can confirm',()=>{
   const i=item('rise',{price:150000,average:150000}),data=dataset([i]);
   const points=[...historyWeek(100000),{priceMin:150000,timestamp:now-3*3600000,offerCount:12}];
-  for(const offers of [3,9]){const s=analyzeHistory(points,{...i,offers},data,{},now);assert.equal(s.short,false);assert.equal(s.watch,true);}
+  for(const offers of [3,9]){const s=analyzeHistory(points,{...i,offers},data,{},now);assert.equal(s.short,false);assert.equal(s.watch,false);}
   for(const offers of [0,1,2])assert.equal(analyzeHistory(points,{...i,offers},data,{},now).watch,false);
   const delayed=analyzeHistory(points,{...i,scan:new Date(now-2*3600000).toISOString()},data,{},now);
-  assert.equal(delayed.short,false);assert.equal(delayed.watch,true);
+  assert.equal(delayed.short,true);assert.equal(delayed.watch,false);assert.equal(delayed.confirmations,2);
   const expired=analyzeHistory(points,{...i,scan:new Date(now-7*3600000).toISOString()},data,{},now);
   assert.equal(expired.short,false);assert.equal(expired.watch,false);
 });
 test('a live rise can use a cached daily baseline without pretending the history was refreshed',()=>{
   const i=item('rise',{price:150000,average:150000}),data=dataset([i]);
   const summary=summarizeHistory([...historyWeek(100000),{priceMin:150000,timestamp:now-3600000,offerCount:12}],i,now);
+  summary.recent=mergeRecentQuotes([...summary.recent,...[40,25,10].map(minutes=>[now-minutes*60000,i.price,i.offers,1])],i,now);
   summary.at=now-18*3600000;
   assert.equal(analyzeHistorySummary(summary,i,data,{},now).short,true);
   summary.at=now-25*3600000;
+  assert.equal(analyzeHistorySummary(summary,i,data,{},now).short,true);
+  summary.daily=summary.daily.map(([date,price])=>[date-30,price]);
   assert.equal(analyzeHistorySummary(summary,i,data,{},now).short,false);
 });
 test('taxes and the trader floor must leave real additional proceeds; loss-making routes stay out of both states',()=>{
@@ -668,12 +682,12 @@ test('unknown observation depth cannot confirm a spike, and live history stays b
   assert.equal(analyzeHistory(points,i,data,{},now).short,false);
   const dense=Array.from({length:36*60},(_,n)=>[now-n*60000,150000,12]);
   const recent=mergeRecentQuotes(dense,i,now);
-  assert.ok(recent.length<=57);assert.ok(recent.every(p=>dense.some(d=>d[0]===p[0])));
+  assert.ok(recent.length<=292);assert.ok(recent.every(p=>dense.some(d=>d[0]===p[0])));
 });
 test('small per-round increases remain useful to batch sellers without inventing full-stack profit',()=>{
   const i=item('ammo',{price:1500,average:1500,basePrice:1000,stack:60,sell:[],types:['ammo']}),data=dataset([i]);
   const points=[...historyWeek(1000),{priceMin:1500,timestamp:now-3600000,offerCount:12}];
-  const s=analyzeHistory(points,i,data,{},now);
+  const s=withLiveScans(points,i,data);
   assert.equal(s.short,true);assert.ok(s.extraNet>0&&s.extraNet<1000);
   assert.equal(s.extraNet,1500-fleaFee(1000,1500,flea)-900);
 });

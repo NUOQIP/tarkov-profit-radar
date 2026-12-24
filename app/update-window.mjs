@@ -12,6 +12,7 @@ export function createUpdateWindow(delayMs=15000, now=()=>Date.now()) {
       paused=value;
     },
     remaining(){return !active?delayMs:paused?left:Math.max(0,deadline-now());},
-    clear(){active=false;paused=false;deadline=0;left=delayMs;}
+    isPaused(){return paused;},
+    clear({keepPaused=false}={}){active=false;if(!keepPaused)paused=false;deadline=0;left=delayMs;}
   };
 }
