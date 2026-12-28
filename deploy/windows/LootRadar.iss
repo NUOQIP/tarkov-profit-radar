@@ -13,7 +13,10 @@ MinVersion=10.0.17763
 WizardStyle=modern dynamic
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
-DisableDirPage=no
+DisableWelcomePage=yes
+DisableDirPage=yes
+DisableReadyPage=yes
+DisableFinishedPage=yes
 DefaultGroupName=塔科夫赚钱监控
 SetupIconFile={#Payload}\LootRadar.ico
 UninstallDisplayIcon={app}\Launcher.exe
@@ -27,6 +30,11 @@ UsePreviousTasks=yes
 
 [Languages]
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[Messages]
+WizardSelectTasks=塔科夫赚钱监控
+SelectTasksDesc=安装完成后自动打开行情
+SelectTasksLabel2=快捷方式和启动选项
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"
@@ -44,12 +52,18 @@ Name: "{autodesktop}\塔科夫赚钱监控"; Filename: "{app}\Launcher.exe"; Wor
 Name: "{userstartup}\LootRadar"; Filename: "{app}\Launcher.exe"; Parameters: "--background"; Tasks: startup
 
 [Run]
-Filename: "{app}\Launcher.exe"; Description: "打开行情"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\Launcher.exe"; WorkingDir: "{app}"; Flags: nowait skipifsilent
 
 [UninstallRun]
 Filename: "{app}\Launcher.exe"; Parameters: "--stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopRadar"
 
 [Code]
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectTasks then
+    WizardForm.NextButton.Caption := '一键安装';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;

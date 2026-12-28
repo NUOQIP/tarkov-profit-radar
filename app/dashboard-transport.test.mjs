@@ -9,6 +9,13 @@ test('catalog recombines exactly, keeps unknown fields dynamic and preserves sig
  assert.deepEqual({...catalog.snapshot,...core.snapshot,items},full.snapshot);assert.equal(core.signals,full.signals);assert.equal(core.ledger,undefined);assert.equal(core.snapshot.items.a.futureField,7);assert.equal(core.snapshot.items.a.basePrice,3);
  assert.deepEqual(dependency(store,'ledger','pve',core.ledgerRevision).records,[{date:'2026-10-30',rows:{a:{version:'v',count:4,min:8}}}]);
 });
+test('trader resets update immediately without invalidating the item catalog',()=>{
+ const store={},a=fixture(),b=fixture();b.snapshot.traders.t.resetTime='2026-10-31T14:00:00Z';
+ const first=splitDashboard(store,a,now),second=splitDashboard(store,b,now);
+ assert.equal(first.catalogRevision,second.catalogRevision);
+ assert.deepEqual(second.snapshot.traders,b.snapshot.traders);
+ assert.equal(dependency(store,'catalog','pve',first.catalogRevision).snapshot.traders,undefined);
+});
 test('price changes do not change dependency versions, catalog changes do; stores and markets isolate',()=>{
  const store={},a=fixture(),first=splitDashboard(store,a,now),b=structuredClone(a);b.snapshot.items.a.price++;
  const second=splitDashboard(store,b,now);assert.equal(second.catalogRevision,first.catalogRevision);assert.equal(second.ledgerRevision,first.ledgerRevision);

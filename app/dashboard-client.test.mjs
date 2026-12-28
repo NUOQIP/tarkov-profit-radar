@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createDashboardClient,browserDashboardStore,createHistoryCache,createModelRecovery,createLedgerRecovery} from './dashboard-client.mjs';
+import {createDashboardClient,browserDashboardStore,createHistoryCache,createModelRecovery,createLedgerRecovery,withTimeout} from './dashboard-client.mjs';
 const fixture=(market='pve',price=50000)=>({version:2,modelVersion:'test-model',market,snapshot:{market,items:{bulb:{price}}},signals:{entries:{}},ledger:[]});
 const storage=()=>{const entries=new Map();return {entries,read:async key=>structuredClone(entries.get(key)),write:async(key,value)=>entries.set(key,structuredClone(value))};};
 test('a repeat visit reuses the public bundle and validates with ETag without account cookies',async()=>{
@@ -95,6 +95,103 @@ test('new market batch invalidates closed history and pending responses without 
 
 const splitCore=(revision='cat')=>({...fixture(),transportVersion:1,catalogRevision:revision,ledgerRevision:'led',snapshot:{market:'pve',items:{bulb:{price:60000}}},ledger:undefined});
 const catalog=(revision='cat')=>({transportVersion:1,modelVersion:'test-model',market:'pve',revision,snapshot:{market:'pve',traders:[{id:'t'}],items:{bulb:{name:'灯泡',price:1},deleted:{name:'removed'}}}});
+test('cold reads run in parallel, never fetch status or collect, and pin a racing catalog to core',async()=>{
+  const urls=[],store=storage();
+  let release;
+  const client=createDashboardClient({store,fetcher:async(url,options)=>{
+    urls.push(url);assert.equal(options.credentials,'omit');
+    if(url.startsWith('/api/dashboard'))return new Promise(resolve=>release=resolve);
+    if(url.includes('revision=cat'))return Response.json(catalog());
+    return Response.json({...catalog('next'),market:'regular'});
+  }});
+  const reading=client.load('pve',{prefetchCatalog:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(urls,['/api/dashboard?market=pve&transport=split','/api/catalog?market=pve&transport=split']);
+  release(Response.json(splitCore()));
+  assert.equal((await reading).snapshot.items.bulb.name,'灯泡');
+  assert.equal(urls.length,3);assert.match(urls[2],/revision=cat$/);
+  const restored=createDashboardClient({store,fetcher:async url=>{assert.match(url,/^\/api\/dashboard/);return Response.json(splitCore());}});
+  await restored.load('pve',{prefetchCatalog:true});
+});
+test('a dropped response, an HTML 522 or truncated JSON retries only that part',async()=>{
+  for(const part of ['catalog','dashboard']){
+    for(const fail of [()=>{throw new TypeError('offline');},()=>new Response('<html>',{status:522}),()=>new Response('{"version":')]){
+      const counts={dashboard:0,catalog:0};
+      const client=createDashboardClient({store:storage(),retryMs:0,fetcher:async url=>{
+        const name=url.split('?')[0].split('/').pop();assert(name in counts);
+        if(++counts[name]===1&&name===part)return fail();
+        return Response.json(name==='dashboard'?splitCore():catalog());
+      }});
+      const result=await client.load('pve',{prefetchCatalog:true});
+      assert.equal(result.snapshot.items.bulb.price,60000);assert.equal(result.snapshot.items.bulb.name,'灯泡');
+      assert.equal(counts[part],2);assert.equal(counts.dashboard+counts.catalog,3);
+    }
+  }
+});
+test('failed speculative catalog uses its one retry on the pinned URL, never on collection',async()=>{
+  const urls=[];
+  const client=createDashboardClient({store:storage(),retryMs:0,fetcher:async url=>{
+    urls.push(url);
+    if(url.startsWith('/api/dashboard'))return Response.json(splitCore());
+    return url.includes('revision=cat')?Response.json(catalog()):new Response('gateway',{status:522});
+  }});
+  assert.equal((await client.load('pve',{prefetchCatalog:true})).snapshot.items.bulb.name,'灯泡');
+  assert.deepEqual(urls,['/api/dashboard?market=pve&transport=split','/api/catalog?market=pve&transport=split','/api/catalog?market=pve&transport=split&revision=cat']);
+});
+test('a slow active stream can exceed the idle timeout, including split UTF-8 characters',async()=>{
+  const bundle=fixture();bundle.snapshot.items.bulb.name='灯泡';
+  const bytes=new TextEncoder().encode(JSON.stringify(bundle)),cut=bytes.indexOf(0xe7);
+  assert(cut>0);
+  let calls=0;
+  const client=createDashboardClient({store:storage(),bodyMs:100,fetcher:async()=>{
+    calls++;
+    return new Response(new ReadableStream({async start(controller){
+      for(const chunk of [bytes.slice(0,cut+1),bytes.slice(cut+1,cut+2),bytes.slice(cut+2)]){
+        await new Promise(resolve=>setTimeout(resolve,42));controller.enqueue(chunk);
+      }
+      controller.close();
+    }}));
+  }});
+  assert.deepEqual(await client.load('pve'),bundle);assert.equal(calls,1);
+});
+test('retry cap, Retry-After and read-only recovery also apply to non-JSON failures',async()=>{
+  for(const [operation,status,after,count] of [['load',503,0,2],['load',503,90,1],['load',403,0,1],['load',429,0,1],['collect',522,0,1],['status',502,0,1]]){
+    let calls=0;
+    const client=createDashboardClient({store:storage(),retryMs:0,fetcher:async()=>{calls++;return new Response('gateway',{status,headers:after?{'Retry-After':String(after)}:{}});}});
+    await assert.rejects(client[operation]('pve'),{status,retryAfterMs:after*1000});
+    assert.equal(calls,count);
+  }
+});
+test('a hanging connection times out independently and retries without native signal helpers',async t=>{
+  t.mock.method(AbortSignal,'any',()=>assert.fail('AbortSignal.any'));
+  t.mock.method(AbortSignal,'timeout',()=>assert.fail('AbortSignal.timeout'));
+  let calls=0;
+  const client=createDashboardClient({store:storage(),connectMs:15,retryMs:0,fetcher:async(url,{signal})=>{
+    if(++calls===1)return new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+    return Response.json(fixture());
+  }});
+  assert.deepEqual(await client.load('pve'),fixture());assert.equal(calls,2);
+  await assert.rejects(withTimeout(null,5,signal=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)))),{name:'TimeoutError'});
+});
+test('a market switch cancels both outstanding reads and suppresses late writes',async()=>{
+  const store=storage(),controller=new AbortController(),signals=[],release=[];
+  const client=createDashboardClient({store,fetcher:(url,{signal})=>new Promise(resolve=>{
+    signals.push(signal);release.push(()=>resolve(Response.json(url.includes('catalog')?catalog():splitCore())));
+  })});
+  const reading=client.load('pve',{signal:controller.signal,prefetchCatalog:true});
+  await new Promise(resolve=>setImmediate(resolve));controller.abort();
+  assert.equal(signals.length,2);assert(signals.every(signal=>signal.aborted));release.forEach(fn=>fn());
+  await assert.rejects(reading,{name:'AbortError'});assert.equal(store.entries.size,0);
+});
+test('blocked IndexedDB property does not prevent a network-only visit',async()=>{
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'indexedDB');
+  try{
+    Object.defineProperty(globalThis,'indexedDB',{configurable:true,get(){throw new DOMException('disabled','SecurityError');}});
+    const client=createDashboardClient({fetcher:async url=>Response.json(url.includes('catalog')?catalog():splitCore())});
+    assert.equal(await client.read('pve'),null);
+    assert.equal((await client.load('pve',{prefetchCatalog:true})).snapshot.items.bulb.name,'灯泡');
+  }finally{if(previous)Object.defineProperty(globalThis,'indexedDB',previous);else delete globalThis.indexedDB;}
+});
 test('split core assembles matching catalog, keeps dynamic item membership and does not wait for ledger',async()=>{
   const requests=[],store=storage();
   const client=createDashboardClient({store,modelVersion:'test-model',fetcher:async url=>{requests.push(url);if(url.startsWith('/api/catalog'))return Response.json(catalog());if(url.startsWith('/api/ledger'))return Response.json({transportVersion:1,modelVersion:'test-model',market:'pve',revision:'led',records:[{date:1,rows:{}}]});return Response.json(splitCore());}});

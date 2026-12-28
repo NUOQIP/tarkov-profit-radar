@@ -5,7 +5,7 @@ import {createAccountUI} from '/accounts-ui.js';
 import { quicklookLayout,opportunityTone } from '/quicklook.js';
 import { PAGES,VISIBLE_PAGES,RUN_VIEW_REVISION,normalizeRunDisplay,normalizeFlipSource,normalizeFlipSort,normalizeHideLowOffers,moduleForPage,resolvePage,migrateWorkspaceViews,supportsSurgeFilter,QUICKLOOK_PRESETS,activeRunTypes,toggleRunPreset } from '/navigation.mjs';
 import { lootPriority,compareLootPriority,runValuationOptions,RUN_MIN_VALUE } from '/loot-priority.mjs';
-import {createDashboardClient,createHistoryCache,createModelRecovery,createLedgerRecovery} from '/dashboard-client.mjs';
+import {createDashboardClient,createHistoryCache,createModelRecovery,createLedgerRecovery,withTimeout} from '/dashboard-client.mjs';
 import {createRowCache} from '/row-cache.mjs';
 import {createItemSearch} from './item-search.mjs';
 import {MODEL_VERSION} from '/engine.js';
@@ -19,7 +19,6 @@ const SELL_RECOMMENDATIONS_ENABLED=true;
 const MARKET_POLL_MS=30000;
 const SIGNAL_RECHECK_MS=30000;
 const MARKET_STATUS_TIMEOUT_MS=10000;
-const DASHBOARD_TIMEOUT_MS=45000;
 // refreshMarket can join an existing collection for 2 minutes, plus delivery time.
 const COLLECT_TIMEOUT_MS=150000;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -143,8 +142,10 @@ function lootOptions(){const current=options();return inQuicklook()?runValuation
 function toast(message){$('#toast').textContent=message;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,3500);}
 async function api(path,market=state.market,signal){
   try{
-    const response=await fetch(`/api/${path}${path.includes('?')?'&':'?'}market=${market}`,{signal:signal?AbortSignal.any([signal,AbortSignal.timeout(45000)]):AbortSignal.timeout(45000)});
-    const result=await response.json();if(!response.ok)throw new Error(result.error||'请求失败');return result;
+    return await withTimeout(signal,45000,async requestSignal=>{
+      const response=await fetch(`/api/${path}${path.includes('?')?'&':'?'}market=${market}`,{signal:requestSignal});
+      const result=await response.json();if(!response.ok)throw new Error(result.error||'请求失败');return result;
+    });
   }catch(error){if(error.name==='TimeoutError'||error.name==='AbortError')throw new Error('行情连接超时，请点击刷新重试');throw error;}
 }
 function syncControls(){
@@ -476,7 +477,7 @@ function applyPending(){
   ledgerRecovery.cancel();ledgerAbort?.abort();activeLedgerKey=JSON.stringify([bundle.market,bundle.modelVersion,bundle.ledgerRevision]);
   if(ledger===null){
     const key=activeLedgerKey,controller=new AbortController();ledgerAbort=controller;
-    dashboardClient.ledger(bundle,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(DASHBOARD_TIMEOUT_MS)])}).then(records=>{
+    dashboardClient.ledger(bundle,{signal:controller.signal}).then(records=>{
       if(controller.signal.aborted||key!==activeLedgerKey||bundle.market!==state.market)return;
       ledger=records;signalCache.clear();
     }).catch(error=>{
@@ -490,7 +491,14 @@ function stageDashboard(bundle,revision=null){
   if(bundle.market!==state.market)return;
   pendingDashboard={...bundle,snapshot:applyCategoryMetadata(applyEventMetadata(bundle.snapshot))};
   receivedRevision=bundle.revision??revision;
-  queueApply();
+  try{queueApply();}
+  catch(error){
+    if(document.body.dataset.loading==='true'){
+      data=null;receivedRevision=null;ledgerAbort?.abort();
+      dashboardClient.discard(bundle.market);
+    }
+    throw error;
+  }
 }
 function reassessCurrentTime(){
   if(document.hidden||!data)return;
@@ -502,25 +510,25 @@ function reassessCurrentTime(){
 function scheduleMarketPoll(delay=MARKET_POLL_MS){
   clearTimeout(pollTimer);
   if(document.hidden)return;
-  pollTimer=setTimeout(pollMarket,Math.max(MARKET_POLL_MS,Math.min(MARKET_POLL_MS*8,Number(delay)||MARKET_POLL_MS)));
+  pollTimer=setTimeout(pollMarket,Math.max(data?MARKET_POLL_MS:5000,Math.min(2147483647,Number(delay)||MARKET_POLL_MS)));
 }
 async function pollMarket(){
   clearTimeout(pollTimer);
   if(document.hidden)return;
   reassessCurrentTime();
-  if(pollBusy){scheduleMarketPoll();return;}
-  if(!data){if(busy)scheduleMarketPoll();else refresh();return;}
+  if(pollBusy||busy){scheduleMarketPoll();return;}
+  if(!data){refresh();return;}
   const market=state.market,controller=new AbortController();pollAbort=controller;pollBusy=true;
   let delay=MARKET_POLL_MS;
   try{
-    const status=await dashboardClient.status(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(MARKET_STATUS_TIMEOUT_MS)])});
+    const status=await withTimeout(controller.signal,MARKET_STATUS_TIMEOUT_MS,signal=>dashboardClient.status(market,{signal}));
     if(controller.signal.aborted||document.hidden||market!==state.market)return;
     // retryAfterMs controls collection, not this read-only version query.
     if(status.revision!==receivedRevision){const outcome=await refresh(false,status);delay=Math.max(delay,outcome?.pollDelayMs||0);}
     else {pollFailures=0;warning(status.warning||data.warning||data.collectionWarning||'');}
   }catch(error){
     if(!controller.signal.aborted&&market===state.market){
-      delay=MARKET_POLL_MS*2**Math.min(++pollFailures,3);
+      delay=Math.max(error.retryAfterMs||0,MARKET_POLL_MS*2**Math.min(++pollFailures,3));
       warning('行情暂未更新，保留上次成功快照。');
     }
   }finally{
@@ -553,27 +561,28 @@ async function refresh(force=false,observedStatus=null){
   refreshAbort?.abort();const controller=new AbortController();refreshAbort=controller;
   const seq=++sequence,market=state.market;busy=true;$('#refresh').disabled=true;$('#refresh').classList.add('spin');
   let delay=MARKET_POLL_MS;
-  if(!data){loading();$('#status').textContent='获取行情中';}
+  if(!data){loading();warning('');$('#status').textContent='获取行情中';}
   try{
     if(!data){
       const cached=await dashboardClient.read(market);if(seq!==sequence)return;
       if(cached){
         loadingPhase(2,'正在还原市场情报');await nextPaint();if(seq!==sequence)return;
-        stageDashboard(cached);finishLoading();
-        warning(Date.now()-Date.parse(cached.snapshot.fetchedAt)>15*60000?'行情更新中，当前显示上次成功快照。':'');
+        try{
+          stageDashboard(cached);finishLoading();
+          warning(Date.now()-Date.parse(cached.snapshot.fetchedAt)>15*60000?'行情更新中，当前显示上次成功快照。':'');
+        }catch{dashboardClient.discard(market);loading();}
       }
     }
     let result,revision=observedStatus?.revision??null,notice=observedStatus?.warning||'';
     if(force){
-      const collected=await dashboardClient.collect(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(COLLECT_TIMEOUT_MS)])});if(seq!==sequence)return;
+      const collected=await withTimeout(controller.signal,COLLECT_TIMEOUT_MS,signal=>dashboardClient.collect(market,{signal}));if(seq!==sequence)return;
       if(collected.status==='failed')throw new Error(collected.warning||'上游暂未提供新行情');
       result=collected.dashboard;notice=collected.warning||'';
       if(!result)throw new Error('刷新结果缺少完整行情');
       if(collected.status==='cooldown')toast(`刷新冷却中${collected.retryAfterMs>0?'，约 '+Math.ceil(collected.retryAfterMs/1000)+' 秒后可重试':''}。`);
       else if(collected.status==='unchanged')toast('已检查上游，暂无新报价。');
     }else{
-      if(!observedStatus){try{const status=await dashboardClient.status(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(MARKET_STATUS_TIMEOUT_MS)])});revision=status.revision;notice=status.warning||'';}catch(error){if(controller.signal.aborted)throw error;}}
-      result=await dashboardClient.load(market,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(DASHBOARD_TIMEOUT_MS)])});
+      result=await dashboardClient.load(market,{signal:controller.signal,prefetchCatalog:!data});
     }
     if(seq!==sequence||controller.signal.aborted)return;
     if(!data){loadingPhase(1,'正在核对价格与利润');await nextPaint();if(seq!==sequence)return;}
@@ -585,13 +594,18 @@ async function refresh(force=false,observedStatus=null){
     return {ok:true,pollDelayMs:delay};
   }catch(error){
     if(seq!==sequence||controller.signal.aborted||error.recovering===true)return;
-    if(!force)delay=MARKET_POLL_MS*2**Math.min(++pollFailures,3);
-    warning(`行情暂未更新：${error.message}${data?'。保留上次成功快照。':''}`);if(data)updateStatus();else $('#status').textContent='等待恢复';
+    if(!force){
+      pollFailures++;
+      const backoff=data?MARKET_POLL_MS*2**Math.min(pollFailures,3):Math.min(60000,5000*2**Math.min(pollFailures-1,4));
+      delay=Math.max(error.retryAfterMs||0,[401,403,429].includes(error.status)?60000:0,backoff);
+    }
+    warning(data?'行情暂未更新，保留上次成功快照。':'');if(data)updateStatus();else $('#status').textContent='等待恢复';
     if(!data){$('#market-loader').classList.add('failed');$('#loading-title').textContent='情报连接中断';$('#loading-retry').hidden=false;}
     return {ok:false,pollDelayMs:delay};
   }finally{if(seq===sequence){busy=false;$('#refresh').disabled=false;$('#refresh').classList.remove('spin');if(!pollBusy)scheduleMarketPoll(delay);}}
 }
 function loading(){
+  $('#loading-retry').removeAttribute('data-boot');
   document.body.dataset.loading='true';$('#market-stage').setAttribute('aria-busy','true');$('#market-loader').classList.remove('failed');$('#loading-retry').hidden=true;
   loadingPhase(0,'正在接收市场情报');
   for(const k of ['loot','flips','crafts']){$('#'+k).innerHTML='';$('#'+k+'-count').textContent='—';}
@@ -881,7 +895,7 @@ document.addEventListener('click',event=>{
 document.addEventListener('keydown',()=>{searchTap=null;searchDismissal=null;},true);
 
 document.addEventListener('click',event=>{
-  const target=event.target.closest('button,[data-open]');
+  const target=event.target.closest('button,[data-open],[data-retry]');
   if(!target)return;
   if(target.dataset.sellPage){sellCarousel?.move(Number(target.dataset.sellPage));return;}
   if(target.dataset.open){
@@ -900,7 +914,12 @@ document.addEventListener('click',event=>{
   if(target.dataset.clearFilter){const key=target.dataset.clearFilter,v=view();if(key==='events')allViews().forEach(x=>x.includeEvents=false);else if(['category','station','flipSource'].includes(key))v[key]='all';else if(key==='hideLowOffers')v.hideLowOffers=false;else view().criteria[key]=0;syncControls();rebuild();render();persist();}
   if(target.dataset.more){limit[target.dataset.more]+=40;render(true);}
   if(target.hasAttribute('data-reset'))resetCurrentFilters();
-  if(target.hasAttribute('data-retry'))refresh();
+  if(target.hasAttribute('data-retry')){
+    if(target.hasAttribute('data-boot'))return;
+    event.preventDefault();
+    if(!data&&!busy){clearTimeout(pollTimer);refresh();}
+    return;
+  }
   if(target.dataset.days){chartDays=Number(target.dataset.days);$$('[data-days]').forEach(b=>b.classList.toggle('active',Number(b.dataset.days)===chartDays));historyDetail();}
   if(target.dataset.quicklookView){view().quicklookView=target.dataset.quicklookView;view().quicklookViewRevision=RUN_VIEW_REVISION;animateNext=true;render();persist();}
   if(target.dataset.quicklookPreset){
@@ -951,7 +970,7 @@ searchInput.addEventListener('compositionend',()=>{searchComposing=false;schedul
 searchInput.addEventListener('input',e=>{if(e.isComposing)searchComposing=true;scheduleSearch();});
 $('#search-clear').addEventListener('click',()=>{clearTimeout(searchTimer);searchComposing=false;state.search='';searchInput.value='';limit={loot:40,flips:30,crafts:30};render();persist();searchInput.focus({preventScroll:true});});
 searchInput.addEventListener('keydown',e=>{if(!searchComposing&&!e.isComposing&&e.keyCode!==229&&e.key==='Escape'&&state.search){e.preventDefault();$('#search-clear').click();}});
-$('#refresh').addEventListener('click',()=>refresh(true));$('#apply-pending').addEventListener('click',applyPending);
+$('#refresh').addEventListener('click',()=>refresh(Boolean(data)));$('#apply-pending').addEventListener('click',applyPending);
 $('#flip-sort').addEventListener('change',e=>{view().flipSort=normalizeFlipSort(e.target.value);displayedOrders.delete('flips');animateNext=true;render(true);persist();});
 $('#fullscreen').addEventListener('click',async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{toast('当前窗口不支持全屏，可放大浏览器窗口。');}});
 $('#settings-button').addEventListener('click',showSettings);$('#filter-button').addEventListener('click',showFilters);
@@ -995,7 +1014,11 @@ $('#detail-content').addEventListener('change',e=>{
 $('#detail-content').addEventListener('click',async e=>{if(e.target.closest('#share-item')&&detailRow){try{await navigator.clipboard.writeText(`${location.origin}/?market=${state.market}&view=items&item=${detailRow.item.id}`);toast('物品链接已复制');}catch{toast('复制不可用，可从地址栏分享网页。');}}});
 $('#export-settings').addEventListener('click',exportSettings);$('#import-settings').addEventListener('click',()=>$('#import-file').click());$('#import-file').addEventListener('change',e=>importSettings(e.target.files[0]));
 
-window.addEventListener('online',()=>{pollFailures=0;if(!document.hidden)pollMarket();});window.addEventListener('offline',()=>warning('网络已离线，保留上次成功行情。'));
+window.addEventListener('online',()=>{
+  pollFailures=0;
+  if(!document.hidden)pollMarket();
+});
+window.addEventListener('offline',()=>warning(data?'网络已离线，保留上次成功行情。':'网络已离线'));
 document.addEventListener('visibilitychange',()=>{
   searchTap=null;searchDismissal=null;
   if(document.hidden){clearTimeout(pollTimer);pollAbort?.abort();return;}
@@ -1012,7 +1035,7 @@ new ResizeObserver(()=>{
   cancelAnimationFrame(quicklookResizeFrame);
   quicklookResizeFrame=requestAnimationFrame(()=>{if(inCloud()&&data&&visible.loot.length)renderQuicklook();});
 }).observe($('#loot'));
-icons();syncControls();saveNavigation();saveGuest();loading();
+icons();syncControls();saveNavigation();saveGuest();
 account=createAccountUI({getSettings:accountSettings,applySettings:applyAccountSettings,getGuestSettings:guestSettings,saveGuest,toast,canRefresh:()=>!$('dialog[open]'),openDialog:dialog=>motion.open(dialog),closeDialog:closePanel,animatePane:root=>motion.swap(root)});
 account.start();if(!document.hidden)refresh();
 // Signal expiry remains independent of network backoff.

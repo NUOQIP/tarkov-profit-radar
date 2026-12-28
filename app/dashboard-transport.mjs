@@ -27,7 +27,8 @@ export function splitDashboard(store,ready,now=Date.now()){
     const fixed={},dynamic={};for(const [key,value] of Object.entries(item))(CATALOG_ITEM_FIELDS.has(key)?fixed:dynamic)[key]=value;
     catalogItems[id]=fixed;dynamicItems[id]=dynamic;
   }
-  const fixed={items:catalogItems};for(const key of ['traders','stations','tasks'])if(Object.hasOwn(top,key)){fixed[key]=top[key];delete top[key];}
+  // Trader reset times change even when every item is identical.
+  const fixed={items:catalogItems};for(const key of ['stations','tasks'])if(Object.hasOwn(top,key)){fixed[key]=top[key];delete top[key];}
   const catalogBody={modelVersion:ready.modelVersion,market:ready.market,snapshot:fixed};
   const catalog=remember(store,'catalog',{transportVersion:1,...catalogBody,revision:revision(catalogBody)});
   const today=new Date(now).toISOString().slice(0,10),cutoff=new Date(now-30*86400000).toISOString().slice(0,10);

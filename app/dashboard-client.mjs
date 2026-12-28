@@ -6,7 +6,9 @@ function valid(entry,market,now){
   return MARKETS.has(market)&&value?.version===2&&value.market===market&&value.snapshot?.market===market&&
     value.snapshot.items&&value.signals?.entries&&Number.isFinite(entry.savedAt)&&now-entry.savedAt>=0&&now-entry.savedAt<MAX_AGE;
 }
-export function browserDashboardStore(indexedDB=globalThis.indexedDB){
+export function browserDashboardStore(indexedDB){
+  // Reading the property itself can throw in a restricted webview.
+  if(indexedDB===undefined){try{indexedDB=globalThis.indexedDB;}catch{indexedDB=null;}}
   let opening;
   function open(){
     if(!opening)opening=new Promise(resolve=>{
@@ -39,22 +41,113 @@ export function browserDashboardStore(indexedDB=globalThis.indexedDB){
   }
   return {read:key=>run('readonly',key),write:(key,value)=>run('readwrite',key,value)};
 }
-export function createDashboardClient({fetcher=globalThis.fetch,store=browserDashboardStore(),now=Date.now,modelVersion,onModelMismatch=()=>{}}={}){
+function checkAbort(signal){
+  if(signal?.aborted)throw signal.reason||new DOMException('Cancelled','AbortError');
+}
+// Keep cancellation usable in browsers without AbortSignal.any/timeout.
+export async function withTimeout(parent,ms,run){
+  checkAbort(parent);
+  const controller=new AbortController(),cancel=()=>controller.abort();
+  parent?.addEventListener('abort',cancel,{once:true});
+  let timer,expired=false;
+  function reset(delay=ms){
+    clearTimeout(timer);
+    if(delay>0)timer=setTimeout(()=>{expired=true;cancel();},delay);
+  }
+  reset();
+  try{
+    const value=await run(controller.signal,reset);
+    checkAbort(controller.signal);
+    return value;
+  }catch(error){
+    checkAbort(parent);
+    if(expired)throw new DOMException('行情连接超时','TimeoutError');
+    throw error;
+  }finally{
+    clearTimeout(timer);parent?.removeEventListener('abort',cancel);
+  }
+}
+function retryPause(ms,signal){
+  checkAbort(signal);
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{signal?.removeEventListener('abort',cancel);resolve();},ms);
+    function cancel(){clearTimeout(timer);reject(signal.reason||new DOMException('Cancelled','AbortError'));}
+    signal?.addEventListener('abort',cancel,{once:true});
+  });
+}
+const transient=error=>error.status?[408,500,502,503,504,520,521,522,523,524].includes(error.status)
+  :['TimeoutError','TypeError','SyntaxError'].includes(error.name);
+export function createDashboardClient({fetcher=globalThis.fetch,store=browserDashboardStore(),now=Date.now,modelVersion,onModelMismatch=()=>{},connectMs=15000,bodyMs=20000,retryMs=750}={}){
   const memory=new Map(),reads=new Map(),dependencies=new Map();
+  // Retry only the interrupted read. Neither a retry nor a reconnect starts collection.
+  async function getJson(url,options,{timed=true,retry=timed,allow304=false}={}){
+    for(let attempt=0;;attempt++){
+      try{
+        return await withTimeout(options.signal,timed?connectMs:0,async(signal,reset)=>{
+          const response=await fetcher(url,{...options,signal,credentials:'omit'});
+          if(allow304&&response.status===304)return {response};
+          if(timed)reset(bodyMs);
+          if(!response.ok){
+            const value=await response.json().catch(()=>null);
+            const header=response.headers.get('retry-after');
+            const wait=header&&(Number.isFinite(Number(header))?Number(header)*1000:Date.parse(header)-now());
+            throw Object.assign(new Error(value?.error||value?.warning||'行情读取失败'),{
+              status:response.status,code:value?.code,retryAfterMs:Math.max(0,wait||0)
+            });
+          }
+          // A slow but active download must not lose its progress to a wall-clock timeout.
+          if(!timed||!response.body?.getReader)return {response,value:await response.json()};
+          const reader=response.body.getReader(),decoder=new TextDecoder();
+          let text='';
+          try{
+            for(;;){
+              const chunk=await reader.read();
+              if(chunk.done)break;
+              checkAbort(signal);reset(bodyMs);
+              text+=decoder.decode(chunk.value,{stream:true});
+            }
+          }finally{reader.releaseLock();}
+          return {response,value:JSON.parse(text+decoder.decode())};
+        });
+      }catch(error){
+        checkAbort(options.signal);
+        if(!retry||attempt||error.retryAfterMs||!transient(error))throw error;
+        await retryPause(retryMs,options.signal);
+      }
+    }
+  }
   const capacity=error=>error.status===413&&error.code==="TRANSPORT_CAPACITY_EXCEEDED";
   const persist=(key,value)=>Promise.resolve().then(()=>store.write(key,value)).catch(()=>{});
   function checkModel(value){if(modelVersion&&value?.modelVersion&&value.modelVersion!==modelVersion){const recovering=onModelMismatch(value.modelVersion)===true;throw Object.assign(new Error("行情版本已更新"),{code:"MODEL_MISMATCH",recovering});}}
-  async function dependency(kind,core,{signal}={}){
+  const dependencyUrl=(kind,market)=>'/api/'+kind+'?market='+encodeURIComponent(market)+'&transport=split';
+  async function firstCatalog(market,signal){
+    let saved;
+    try{saved=await store.read('catalog:'+market);}catch{}
+    checkAbort(signal);
+    if(saved?.value?.market===market&&saved.value.snapshot?.items)return {value:saved.value,stored:true};
+    // Reserve the second attempt for the exact revision returned by the dashboard.
+    return getJson(dependencyUrl('catalog',market),{signal,cache:'reload'},{retry:false});
+  }
+  async function dependency(kind,core,{signal,catalogRead}={}){
     const revision=core[kind+"Revision"],key=[kind,core.market,core.modelVersion,revision].join(":");
     let entry=dependencies.get(key);
-    if(!entry){try{entry=await store.read(kind+":"+core.market);}catch{}}
+    if(!entry&&!catalogRead){try{entry=await store.read(kind+":"+core.market);}catch{}}
     const matches=v=>v?.transportVersion===1&&v.market===core.market&&v.modelVersion===core.modelVersion&&v.revision===revision;
     const complete=v=>kind==="catalog"?v?.snapshot?.items&&Object.keys(core.snapshot.items).every(id=>v.snapshot.items[id]&&typeof v.snapshot.items[id]==="object"&&Object.keys(v.snapshot.items[id]).length>0):Array.isArray(v?.records);
-    signal?.throwIfAborted();
+    checkAbort(signal);
     if(matches(entry?.value)&&complete(entry.value)){dependencies.set(key,entry);return entry.value;}
-    const response=await fetcher("/api/"+kind+"?market="+encodeURIComponent(core.market)+"&transport=split&revision="+encodeURIComponent(revision),{signal,credentials:"omit",cache:"reload"});
-    const value=await response.json();signal?.throwIfAborted();
-    if(!response.ok)throw Object.assign(new Error(value.error||"行情资料读取失败"),{status:response.status,code:value.code});
+    const early=kind==='catalog'&&catalogRead?await catalogRead:null;
+    checkAbort(signal);
+    if(early?.error){
+      if(early.error.retryAfterMs||(!transient(early.error)&&![404,409].includes(early.error.status)))throw early.error;
+      await retryPause(retryMs,signal);
+    }
+    // A collection may have finished between the two requests. Only join an exact match.
+    let value=early?.value;
+    if(!matches(value)||!complete(value)){
+      ({value}=await getJson(dependencyUrl(kind,core.market)+'&revision='+encodeURIComponent(revision),{signal,cache:'reload'},{retry:!early||early.stored===true}));
+    }
+    checkAbort(signal);
     checkModel(value);if(!matches(value))throw Object.assign(new Error("行情资料版本不一致"),{status:409});
     if(!complete(value))throw new Error("行情资料不完整");
     entry={value,savedAt:now()};dependencies.set(key,entry);
@@ -79,9 +172,8 @@ export function createDashboardClient({fetcher=globalThis.fetch,store=browserDas
   }
   async function request(path,market,{signal}={}){
     if(!MARKETS.has(market))throw new Error('未知市场');
-    const response=await fetcher('/api/'+path+'?market='+encodeURIComponent(market)+(path==='collect'?'&transport=split':''),{signal,credentials:'omit',cache:'no-store'});
-    const value=await response.json();signal?.throwIfAborted();
-    if(!response.ok)throw Object.assign(new Error(value.error||value.warning||'行情读取失败'),{status:response.status,code:value.code});
+    const {value}=await getJson('/api/'+path+'?market='+encodeURIComponent(market)+(path==='collect'?'&transport=split':''),{signal,cache:'no-store'},{timed:false});
+    checkAbort(signal);
     if(value.market!==market)throw new Error('行情市场不一致');
     return value;
   }
@@ -109,22 +201,35 @@ export function createDashboardClient({fetcher=globalThis.fetch,store=browserDas
     }
     return usable(entry,market)?entry.value:null;
   }
-  async function load(market,{signal}={},attempt=0,legacy=false){
+  async function load(market,{signal,prefetchCatalog=false}={},attempt=0,legacy=false){
     if(!MARKETS.has(market))throw new Error('未知市场');
     const cached=memory.get(market),headers=cached?.etag?{'If-None-Match':cached.etag}:{},url='/api/dashboard?market='+encodeURIComponent(market)+(legacy?'':'&transport=split');
-    let response=await fetcher(url,{signal,headers,credentials:'omit',cache:'no-cache'});
-    if(response.status===304){
-      if(usable(cached,market))return cached.value;
-      response=await fetcher(url,{signal,credentials:'omit',cache:'reload'});
+    checkAbort(signal);
+    const controller=prefetchCatalog&&!legacy&&!usable(cached,market)?new AbortController():null;
+    const cancel=()=>controller?.abort();
+    if(controller)signal?.addEventListener('abort',cancel,{once:true});
+    const catalogRead=controller&&firstCatalog(market,controller.signal).catch(error=>({error}));
+    try{
+      let {response,value}=await getJson(url,{signal,headers,cache:'no-cache'},{allow304:true});
+      checkAbort(signal);
+      if(response.status===304){
+        if(usable(cached,market))return cached.value;
+        ({response,value}=await getJson(url,{signal,cache:'reload'}));
+      }
+      if(value?.market!==market||value.snapshot?.market!==market)throw new Error('行情市场不一致');
+      const bundle=await assemble(value,{signal,catalogRead});
+      checkAbort(signal);
+      return accept(market,bundle,response.headers.get('etag'));
+    }catch(error){
+      checkAbort(signal);
+      if(error.status===409&&attempt<1)return load(market,{signal},attempt+1,legacy);
+      if((capacity(error)||[404,409].includes(error.status))&&!legacy)return load(market,{signal},attempt+1,true);
+      throw error;
+    }finally{
+      cancel();signal?.removeEventListener('abort',cancel);
     }
-    const value=await response.json();
-    signal?.throwIfAborted();
-    if(!response.ok){const error=Object.assign(new Error(value.error||'行情读取失败'),{status:response.status,code:value.code});if(capacity(error)&&!legacy)return load(market,{signal},attempt+1,true);throw error;}
-    // Persistence is best effort; quota limits must not block displaying the market.
-    try{return accept(market,await assemble(value,{signal}),response.headers.get('etag'));}
-    catch(error){if(error.status===409&&attempt<1)return load(market,{signal},attempt+1,legacy);if((capacity(error)||[404,409].includes(error.status))&&!legacy)return load(market,{signal},attempt+1,true);throw error;}
   }
-  return {read,load,status,collect,ledger};
+  return {read,load,status,collect,ledger,discard:market=>memory.delete(market)};
 }
 
 // One bounded pair survives reload, while a later client/server release can recover again.
@@ -154,8 +259,8 @@ export function createHistoryCache({load,now=Date.now,ttl=300000,maxEntries=64}=
     const hit=entries.get(key),age=hit?now()-hit.receivedAt:Infinity;if(!force&&hit&&age>=0&&age<ttl)return peek(key);
     if(requests.has(key)){if(!force)return requests.get(key).promise;requests.get(key).controller.abort();}
     const controller=new AbortController(),request={controller};
-    request.promise=Promise.resolve().then(()=>{controller.signal.throwIfAborted();return load(key,controller.signal);}).then(value=>{
-      controller.signal.throwIfAborted();entries.delete(key);entries.set(key,{value,receivedAt:now()});
+    request.promise=Promise.resolve().then(()=>{checkAbort(controller.signal);return load(key,controller.signal);}).then(value=>{
+      checkAbort(controller.signal);entries.delete(key);entries.set(key,{value,receivedAt:now()});
       while(entries.size>maxEntries)entries.delete(entries.keys().next().value);
       return value;
     }).finally(()=>{if(requests.get(key)===request)requests.delete(key);});

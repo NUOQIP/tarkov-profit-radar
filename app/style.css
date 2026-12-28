@@ -244,7 +244,11 @@ body[data-loading=true] .market-stage>main{visibility:hidden;pointer-events:none
 .loader-corners{position:absolute;inset:0;background:linear-gradient(var(--gold),var(--gold)) 0 0/15px 1px no-repeat,linear-gradient(var(--gold),var(--gold)) 0 0/1px 15px no-repeat,linear-gradient(var(--gold),var(--gold)) 100% 100%/15px 1px no-repeat,linear-gradient(var(--gold),var(--gold)) 100% 100%/1px 15px no-repeat;opacity:.5}
 .loader-coordinate{position:absolute;bottom:-12px;font:8px Bahnschrift,sans-serif;letter-spacing:2px;color:var(--muted)}
 .loader-steps{display:flex;gap:17px;font-size:10px;color:var(--muted);margin-top:5px}.loader-steps span{padding-top:8px;border-top:2px solid var(--line)}.loader-steps .current{color:var(--gold);border-color:var(--gold)}.loader-steps .done{color:var(--ink);border-color:var(--ink)}
-.market-loader.failed .crate-scan{display:none}.market-loader.failed .loot-cell{animation:none}.market-loader button{padding:8px 18px;background:var(--gold);color:var(--canvas)}
+.market-loader.failed .crate-scan{display:none}.market-loader.failed .loot-cell{animation:none}
+#loading-retry{padding:8px 18px;background:var(--gold);color:var(--canvas);border-radius:6px;font-size:14px;text-decoration:none}
+/* Native reload remains available if the application bundle never arrives. */
+#loading-retry[data-boot]{animation:boot-retry 0s 10s backwards}
+@keyframes boot-retry{from{visibility:hidden}to{visibility:visible}}
 @keyframes stash-scan{from{top:-30px}to{top:100%}}
 @keyframes stash-found{0%,12%,100%{opacity:.18;transform:scale(.94)}24%,82%{opacity:1;transform:scale(1);border-color:color-mix(in srgb,var(--gold) 40%,transparent)}}
 @media(max-height:650px){.loot-loader-art{transform:scale(.75);height:133px}.market-loader{gap:8px}.market-loader h2{font-size:15px}}
